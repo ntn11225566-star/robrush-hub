@@ -26,13 +26,14 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/ntn11225566-star/robr
 
 Player box, name, health bar, distance, role, weapon, tracer, skeleton, chams.
 
-**Wall check** colours every element by line of sight: **white** while real
-geometry sits between you and them, **green** the moment you can see them.
-Every character is excluded from the ray filter, so another player standing in
-front of your target is not counted as cover - only the map is. Checks are
-staggered to one per player per 150 ms and only run for players already on
-screen. Needs the executor's `Drawing` library; without it the ESP silently
-does nothing instead of erroring.
+**Wall check** colours every element by line of sight. Colour comes from the
+player's role: **red = criminal**, **blue = police**, **white = civilian**.
+Behind a wall the same colour is drawn at 40% brightness, so you can still tell
+who it is. Every character is excluded from the ray filter, so another player
+standing in front of your target is not counted as cover - only the map is.
+Checks are staggered to one per player per 150 ms and only run for players
+already on screen. Needs the executor's `Drawing` library; without it the ESP
+silently does nothing instead of erroring.
 
 Refresh rate is a slider (10-60 Hz) and there is a max-distance cut-off.
 
@@ -46,11 +47,21 @@ swapped. The camera never moves, so nothing looks off in third person.
 - **FOV** up to 360 degrees, i.e. no angle limit at all.
 - **Target bone** Head / Torso / Legs / Random. The part is passed straight
   into the packet, so the server's own damage model treats it as a headshot.
-- **Auto shoot** clicks for you at the configured rate whenever a target is
-  valid. Uses `mouse1click` (or `VirtualUser` as a fallback).
+- **Auto shoot** sends the shoot packet itself at the configured rate whenever a
+  target is valid. It never touches your mouse - no `mouse1click`, no
+  `VirtualUser`, nothing the game or your cursor can see.
 - **Wallbang** ignores geometry when picking a target.
 - **Party check** skips teammates (`RRParty` attribute).
 - **Target priority** crosshair angle or nearest.
+
+### Hitbox expander (Combat)
+
+Scales every other player's parts up on your client (1x-10x). The client's own
+shot raycast runs against those replicas, so a bigger box means easier hits -
+silent aim lands on it too. Sizes are cached and restored exactly when you turn
+it off or unload, so nothing stays inflated. Re-applied every 0.5 s to catch
+respawns. Server-side hitboxes are untouched; this only changes what your
+client aims at.
 
 ### Rapid fire (Combat)
 
