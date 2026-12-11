@@ -54,6 +54,20 @@ swapped. The camera never moves, so nothing looks off in third person.
 - **Party check** skips teammates (`RRParty` attribute).
 - **Target priority** crosshair angle or nearest.
 
+### No spread / no recoil (Combat)
+
+Patches the `GunFeel` module table itself. `CombatClient` holds the same table
+through `require`, so the game's own shot math is what changes - no packet
+forgery, nothing to desync.
+
+- **No spread** sets `GunFeel.SPREAD_EASE = 0`, which zeroes the random cone in
+  `computeShot`. The weapon's own pellet pattern (shotgun spread, etc.) is kept.
+- **No recoil** replaces `recoilStep`, `kickStep`, `pointKick`, `pointStep` and
+  `bodyKick` with constants, so camera pitch/yaw kick, fov punch, roll and
+  crosshair jump all stop.
+
+Both restore the original functions exactly when switched off or on unload.
+
 ### Hitbox expander (Combat)
 
 Scales every other player's parts up on your client (1x-10x). The client's own

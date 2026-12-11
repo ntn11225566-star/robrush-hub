@@ -52,6 +52,11 @@ def run_mock():
         "hitbox grew=true",
         "hitbox no stack=true",
         "hitbox restored=true",
+        "accuracy applied=true",
+        "nospread ease=true",
+        "norecoil untouched=true",
+        "norecoil zero=true",
+        "accuracy restored=true",
         "installHook=false",
     ]
     missing = [c for c in checks if c not in out]

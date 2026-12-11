@@ -74,6 +74,10 @@ local cfg = {
         enabled = false,
         scale = 2,
     },
+    accuracy = {
+        nospread = false,
+        norecoil = false,
+    },
 }
 RR.cfg = cfg
 
@@ -247,10 +251,14 @@ end
 -- pure: given the args of Combat:FireServer("shoot", ...), return the args to
 -- send. kept separate from the namecall hook so it is testable without an
 -- executor metatable.
+--
+-- wallbang rewrites the packet too, not just target picking: the client's own
+-- raycast stops at the wall and reports the wall instance, so claiming the
+-- player instead is what makes the shot penetrate.
 function RR.rewriteShoot(args)
     if type(args) ~= "table" or args[1] ~= "shoot" then return args end
 
-    if cfg.aim.silent then
+    if cfg.aim.silent or cfg.aim.wallbang then
         local part = targetPart()
         if part then
             local pos = part.Position
@@ -314,6 +322,76 @@ local function installHook()
     return hooked
 end
 RR.installHook = installHook
+
+-- ============================================================================
+-- no spread / no recoil
+-- ============================================================================
+-- GunFeel is a module table, and CombatClient keeps the same table (require
+-- cache), so patching fields here changes what the game itself calls. No packet
+-- forgery needed.
+--
+-- spread: computeShot does `spread = u42.value * GunFeel.SPREAD_EASE`, so a 0
+--   ease zeroes the random cone while leaving the weapon's own pellet pattern.
+-- recoil: the camera offset comes from recoilStep (aim) and kickStep (fov/roll).
+--   Both are replaced with constants, so the view never moves off the crosshair.
+local GunFeel, accuracyOrig, accuracyOn = nil, nil, false
+
+local function loadGunFeel()
+    if GunFeel then return GunFeel end
+    pcall(function()
+        GunFeel = require(RS:WaitForChild("RobRushWeapons", 20):WaitForChild("GunFeel", 20))
+    end)
+    return GunFeel
+end
+
+local function applyAccuracy()
+    local gf = loadGunFeel()
+    if not gf then return false end
+
+    if cfg.accuracy.nospread or cfg.accuracy.norecoil then
+        if not accuracyOn then
+            accuracyOrig = {
+                SPREAD_EASE = gf.SPREAD_EASE,
+                recoilStep = gf.recoilStep,
+                kickStep = gf.kickStep,
+                pointKick = gf.pointKick,
+                pointStep = gf.pointStep,
+                bodyKick = gf.bodyKick,
+            }
+            accuracyOn = true
+        end
+
+        if cfg.accuracy.nospread then
+            gf.SPREAD_EASE = 0
+        elseif accuracyOrig.SPREAD_EASE ~= nil then
+            gf.SPREAD_EASE = accuracyOrig.SPREAD_EASE
+        end
+
+        if cfg.accuracy.norecoil then
+            gf.recoilStep = function() return Vector2.new(0, 0) end
+            gf.kickStep = function() return 0, 0 end
+            gf.pointKick = function() end
+            gf.pointStep = function() return 0, 0 end
+            gf.bodyKick = function() end
+        else
+            gf.recoilStep = accuracyOrig.recoilStep
+            gf.kickStep = accuracyOrig.kickStep
+            gf.pointKick = accuracyOrig.pointKick
+            gf.pointStep = accuracyOrig.pointStep
+            gf.bodyKick = accuracyOrig.bodyKick
+        end
+    elseif accuracyOn then
+        gf.SPREAD_EASE = accuracyOrig.SPREAD_EASE
+        gf.recoilStep = accuracyOrig.recoilStep
+        gf.kickStep = accuracyOrig.kickStep
+        gf.pointKick = accuracyOrig.pointKick
+        gf.pointStep = accuracyOrig.pointStep
+        gf.bodyKick = accuracyOrig.bodyKick
+        accuracyOn = false
+    end
+    return true
+end
+RR.applyAccuracy = applyAccuracy
 
 -- ============================================================================
 -- fire the shoot packet ourselves instead of simulating a mouse click. same
@@ -1047,10 +1125,13 @@ local function buildUI()
 
     aimTab:CreateToggle({
         name = "Wallbang",
-        description = "Ignore geometry when picking a target.",
+        description = "Shots pass through walls. Rewrites the hit to the player even when the ray dies on geometry.",
         flag = "aim_wallbang",
         value = cfg.aim.wallbang,
-        callback = function(v) cfg.aim.wallbang = v end,
+        callback = function(v)
+            cfg.aim.wallbang = v
+            installHook()
+        end,
     })
 
     aimTab:CreateToggle({
@@ -1263,6 +1344,30 @@ local function buildUI()
         end,
     })
 
+    combatTab:CreateSection({ name = "Accuracy" })
+
+    combatTab:CreateToggle({
+        name = "No spread",
+        description = "Bullets fly exactly where you aim. Removes the random cone, keeps the pellet pattern.",
+        flag = "acc_nospread",
+        value = cfg.accuracy.nospread,
+        callback = function(v)
+            cfg.accuracy.nospread = v
+            applyAccuracy()
+        end,
+    })
+
+    combatTab:CreateToggle({
+        name = "No recoil",
+        description = "Camera kick, fov punch, roll and crosshair jump are all zeroed.",
+        flag = "acc_norecoil",
+        value = cfg.accuracy.norecoil,
+        callback = function(v)
+            cfg.accuracy.norecoil = v
+            applyAccuracy()
+        end,
+    })
+
     -- ----------------------------------------------------------------- loot
     local lootTab = window:CreateTab({ name = "Loot" })
 
@@ -1378,6 +1483,8 @@ local function buildUI()
             if RR.window then pcall(function() RR.window:Unload() end) end
             for _, o in pairs(esp.objs) do destroyESP(o) end
             shrinkAll()
+            cfg.accuracy.nospread, cfg.accuracy.norecoil = false, false
+            applyAccuracy()
             setFullbright(false)
         end,
     })
@@ -1404,7 +1511,7 @@ local hitboxAccum = 0
 
 RunService.RenderStepped:Connect(function(dt)
     -- aim target, cheap: rescan every frame but only when needed
-    if cfg.aim.silent or cfg.aim.autoshoot then
+    if cfg.aim.silent or cfg.aim.autoshoot or cfg.aim.wallbang then
         scanTarget()
     end
 

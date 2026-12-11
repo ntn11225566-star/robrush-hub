@@ -145,8 +145,20 @@ local RS = inst("ReplicatedStorage", "ReplicatedStorage")
 local combat = inst("RemoteEvent", "Combat")
 local combatSent = {}
 combat.FireServer = function(self, ...) combatSent[#combatSent + 1] = { ... } end
+-- GunFeel: the real module table the game's CombatClient holds via require().
+-- Patching its fields is how no-spread / no-recoil work.
+local gunFeel = inst("ModuleScript", "GunFeel")
+gunFeel._module = {
+    SPREAD_EASE = 0.9,
+    recoilStep = function() return Vector2.new(5, 5) end,
+    kickStep = function() return 7, 3 end,
+    pointKick = function() end,
+    pointStep = function() return 4, 4 end,
+    bodyKick = function() end,
+}
+require = function(mod) return mod._module end
 local inventory = inst("RemoteEvent", "Inventory")
-local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat)
+local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat); weapons:Add(gunFeel)
 local chrFolder = inst("Folder", "RobRushCharacter"); chrFolder:Add(inventory)
 RS:Add(weapons); RS:Add(chrFolder)
 RS.WaitForChild = function(self, n)
@@ -272,6 +284,20 @@ local multi = { "shoot", false, { Vector3.new(), Vector3.new() }, { "a", "b" }, 
 RR.rewriteShoot(multi)
 say("rewrite multi=" .. tostring(multi[3][1] == fakePart.Position and multi[4][2] == fakePart))
 
+-- wallbang: the ray died on geometry (hit instance = wall, pos = wall face).
+-- turning silent aim off must still replace that wall with the player.
+RR.cfg.aim.silent = false
+RR.cfg.aim.wallbang = true
+local wallHit = { "shoot", false, Vector3.new(0, 0, -12), "WallPart", nil }
+RR.rewriteShoot(wallHit)
+say("wallbang pos=" .. tostring(wallHit[3] == fakePart.Position) .. " inst=" .. tostring(wallHit[4] == fakePart))
+
+-- with both features off the packet must keep the wall it actually hit
+RR.cfg.aim.wallbang = false
+local untouched = { "shoot", false, Vector3.new(0, 0, -12), "WallPart", nil }
+RR.rewriteShoot(untouched)
+say("wallbang off=" .. tostring(untouched[3].Z == -12 and untouched[4] == "WallPart"))
+
 -- non-shoot packets must pass through untouched
 local other = { "reload" }
 RR.rewriteShoot(other)
@@ -320,6 +346,26 @@ say("hitbox no stack=" .. tostring(head.Size.X == 2))
 RR.shrinkHitboxes()
 say("hitbox restored=" .. tostring(head.Size.X == 1 and head.Size.Y == 1))
 RR.cfg.hitbox.enabled = false
+
+-- no spread / no recoil patch the GunFeel module the game itself calls
+local gf = gunFeel._module
+RR.cfg.accuracy.nospread = true
+RR.cfg.accuracy.norecoil = false
+say("accuracy applied=" .. tostring(RR.applyAccuracy()))
+say("nospread ease=" .. tostring(gf.SPREAD_EASE == 0))
+say("norecoil untouched=" .. tostring(gf.recoilStep().X == 5))
+
+RR.cfg.accuracy.norecoil = true
+RR.applyAccuracy()
+local r = gf.recoilStep()
+local kx, ky = gf.kickStep()
+say("norecoil zero=" .. tostring(r.X == 0 and r.Y == 0 and kx == 0 and ky == 0))
+
+-- turning them back off must restore the originals exactly
+RR.cfg.accuracy.nospread = false
+RR.cfg.accuracy.norecoil = false
+RR.applyAccuracy()
+say("accuracy restored=" .. tostring(gf.SPREAD_EASE == 0.9 and gf.recoilStep().X == 5 and gf.kickStep() == 7))
 
 -- hook install without getrawmetatable must fail soft, not throw
 local ok3 = RR.installHook()
