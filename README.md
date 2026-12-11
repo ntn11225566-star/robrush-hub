@@ -59,6 +59,11 @@ swapped. The camera never moves, so nothing looks off in third person.
   target is valid. It never touches your mouse - no `mouse1click`, no
   `VirtualUser`, nothing the game or your cursor can see.
 - **Wallbang** ignores geometry when picking a target.
+- **Vehicles** aims at players sitting in cars. A seated player is wrapped in
+  the car hull, so the game converts the shot into car space and lets `CarHit`
+  re-cast it through the hull. That tuple (`carHit`, argument 5) is rebuilt for
+  the new target - leaving the old one in place is why a passenger used to be
+  unhittable.
 - **Party check** skips your party only (`RRParty` attribute, the same id the
   game's own `partyOf()` reads). It is not a team filter: a criminal can still
   shoot another criminal, only cops are protected from cops.
@@ -89,11 +94,31 @@ it off or unload, so nothing stays inflated. Re-applied every 0.5 s to catch
 respawns. Server-side hitboxes are untouched; this only changes what your
 client aims at.
 
-### Rapid fire (Combat)
+### Rapid fire / damage multiplier (Combat)
 
-Sends the same shoot packet N times per shot (2-10) with an optional delay
-between each. Multiplies damage per trigger pull, so a normal duel becomes
-one-sided. Off by default.
+The shoot packet carries no damage value - the server computes it from the
+weapon's `Config` and the part that was hit. The only real lever is sending more
+shots, so this does two things at once:
+
+- divides `Config[weapon].rr.cd`, the cooldown that gates the game's own fire
+  loop (and updates `rpm` to match), raising the actual rate of fire
+- sends the shoot packet N times per trigger pull
+
+Delay `0 ms` puts the whole burst in the same frame, which is the strongest and
+the most obvious. Off at 1x.
+
+### Reload (Combat)
+
+- **Auto reload** sends the game's own `Combat:FireServer("reload")` as soon as
+  the equipped mag hits the threshold.
+- **Fast reload** divides every weapon's `reloadTime` (and the shotgun shell
+  `preTime`/`castTime`/`postTime`) by the multiplier.
+- **Instant reload** drives those same numbers to the floor instead. It is a
+  small value rather than `0` because the HUD divides by `reloadTime` for its
+  progress bar.
+
+The server owns the real ammo count: it writes `RRMag_N` back and the client
+mirrors it, so a reload the server refuses simply reverts the HUD.
 
 ### Auto loot (Loot)
 

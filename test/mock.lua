@@ -82,7 +82,14 @@ local function v2(x, y)
 end
 Vector2 = { new = function(x, y) return v2(x, y) end }
 CFrame = {
-    new = function(p) return { Position = p or Vector3.new(0, 0, 0), LookVector = Vector3.new(0, 0, -1) } end,
+    new = function(p)
+        local cf = { Position = p or Vector3.new(0, 0, 0), LookVector = Vector3.new(0, 0, -1) }
+        -- identity-ish transforms are enough: the tests only assert that the
+        -- payload is built and shaped like the game's tuple
+        cf.PointToObjectSpace = function(self, v) return v - self.Position end
+        cf.VectorToObjectSpace = function(self, v) return v end
+        return cf
+    end,
 }
 RaycastParams = {
     new = function()
@@ -161,12 +168,27 @@ local inventory = inst("RemoteEvent", "Inventory")
 -- weapon Config: reloadTime is what fast reload divides
 local wconfig = inst("ModuleScript", "Config")
 wconfig._module = {
-    rc556_m1 = { kind = "gun", reloadTime = 2.467 },
-    dp9_m1 = { kind = "gun", reloadTime = 2 },
+    rc556_m1 = { kind = "gun", reloadTime = 2.467, rpm = 660, rr = { cd = 0.0909 } },
+    dp9_m1 = { kind = "gun", reloadTime = 2, rpm = 600, rr = { cd = 0.1 } },
     Fists = { kind = "melee" },
 }
 local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat); weapons:Add(gunFeel); weapons:Add(wconfig)
-local chrFolder = inst("Folder", "RobRushCharacter"); chrFolder:Add(inventory)
+-- CarHit: carOf walks up from a part looking for a Model with CarKey + Chassis
+local carHitMod = inst("ModuleScript", "CarHit")
+carHitMod._module = {
+    carOf = function(part)
+        local p = part.Parent
+        for _ = 1, 4 do
+            if not p then return nil end
+            if p.ClassName == "Model" and p:GetAttribute("CarKey") and p:FindFirstChild("Chassis") then
+                return p, true
+            end
+            p = p.Parent
+        end
+        return nil
+    end,
+}
+local chrFolder = inst("Folder", "RobRushCharacter"); chrFolder:Add(inventory); chrFolder:Add(carHitMod)
 RS:Add(weapons); RS:Add(chrFolder)
 RS.WaitForChild = function(self, n)
     for _, c in ipairs(self._children) do if c.Name == n then return c end end
@@ -435,6 +457,33 @@ say("fast reload rescale=" .. tostring(math.abs(wc.rc556_m1.reloadTime - 2.467 /
 RR.cfg.reload.fast = false
 RR.applyReload()
 say("reload restored=" .. tostring(wc.rc556_m1.reloadTime == 2.467 and wc.dp9_m1.reloadTime == 2))
+
+-- instant reload drives reloadTime and the shotgun shell timings to the floor
+wconfig._module.shotgun_m1 = {
+    kind = "gun", reloadTime = 2.467,
+    shells = { preTime = 0.917, castTime = 0.917, postTime = 0.417 },
+}
+RR.cfg.reload.instant = true
+RR.cfg.reload.speed = 1
+RR.applyReload()
+local sg = wc.shotgun_m1
+say("instant reload=" .. tostring(sg.reloadTime < 0.06 and sg.shells.castTime < 0.06 and sg.shells.postTime < 0.06))
+say("instant no div0=" .. tostring(sg.reloadTime > 0))
+RR.cfg.reload.instant = false
+RR.applyReload()
+say("instant restored=" .. tostring(sg.reloadTime == 2.467 and sg.shells.preTime == 0.917 and sg.shells.castTime == 0.917))
+
+-- rapid fire divides the real fire cooldown (Config[weapon].rr.cd), which is
+-- what gates the game's own fire loop, and keeps rpm in step
+RR.cfg.rapid.enabled = true
+RR.cfg.rapid.count = 4
+say("rapid applied=" .. tostring(RR.applyRapid()))
+say("rapid cd=" .. tostring(math.abs(wc.rc556_m1.rr.cd - 0.0909 / 4) < 1e-9))
+say("rapid rpm=" .. tostring(math.abs(wc.rc556_m1.rpm - 60 / (0.0909 / 4)) < 1e-6))
+RR.cfg.rapid.enabled = false
+RR.cfg.rapid.count = 1
+RR.applyRapid()
+say("rapid restored=" .. tostring(wc.rc556_m1.rr.cd == 0.0909 and wc.rc556_m1.rpm == 660))
 
 -- auto reload: only fires when the equipped mag is at or below the threshold
 lp:SetAttribute("RRWeaponSlot", 0)

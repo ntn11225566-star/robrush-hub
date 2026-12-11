@@ -54,10 +54,11 @@ local cfg = {
         teamcheck = true,
         policecheck = true,
         wallbang = false,
+        vehicles = true,
         mode = "Crosshair",
         rate = 12,
     },
-    rapid = { enabled = false, count = 3, delay = 0.03 },
+    rapid = { enabled = false, count = 1, delay = 0 },
     loot = {
         auto = false,
         range = 150,
@@ -82,6 +83,7 @@ local cfg = {
     reload = {
         auto = false,
         fast = false,
+        instant = false,
         speed = 3,
         threshold = 0,
     },
@@ -143,6 +145,49 @@ RR.sameParty = sameParty
 RR.sameRoleBlocked = sameRoleBlocked
 
 -- ============================================================================
+-- vehicles
+-- ============================================================================
+-- CombatClient never raycasts straight at a seated player: the car hull is in
+-- the way, so it converts the shot into car space and lets CarHit re-cast
+-- through the hull (CarHit.cast, SEATED_RAY collision group). a rewrite that
+-- only swaps hitPos/hitInstance leaves the original car tuple behind, so the
+-- shot keeps resolving against the car body. rebuilding that tuple for the new
+-- target is what makes a seated enemy actually hittable.
+local CarHit
+
+local function loadCarHit()
+    if CarHit then return CarHit end
+    pcall(function()
+        CarHit = require(RS:WaitForChild("RobRushCharacter", 20):WaitForChild("CarHit", 20))
+    end)
+    return CarHit
+end
+
+local function carOf(part)
+    local ch = loadCarHit()
+    if not ch or not part then return nil end
+    local ok, car = pcall(ch.carOf, part)
+    return (ok and car) or nil
+end
+
+-- {carModel, pointInCarSpace, directionInCarSpace}, the exact shape
+-- CombatClient builds from chassis:PointToObjectSpace / VectorToObjectSpace.
+local function carHitFor(car, origin, targetPos)
+    if not car or not origin or not targetPos then return false end
+    local ok, payload = pcall(function()
+        local chassis = car:FindFirstChild("Chassis")
+        if not chassis then return false end
+        local delta = targetPos - origin
+        if delta.Magnitude < 1e-3 then return false end
+        local cf = chassis.CFrame
+        return { car, cf:PointToObjectSpace(origin), cf:VectorToObjectSpace(delta.Unit) }
+    end)
+    return (ok and payload) or false
+end
+RR.carOf = carOf
+RR.carHitFor = carHitFor
+
+-- ============================================================================
 -- raycast / visibility
 -- ============================================================================
 local rayParams = RaycastParams.new()
@@ -164,11 +209,22 @@ local function charFilter()
     return list
 end
 
--- white = wall between you and them, green = clear line of sight
-local function visibleFromCamera(part)
+-- white = wall between you and them, green = clear line of sight.
+-- extra may name one model to ignore: for a seated target the car itself sits
+-- between the camera and their body, so testing through it is the only way to
+-- learn whether the car is exposed or behind a building.
+local function visibleFromCamera(part, extra)
     local cam = workspace.CurrentCamera
     if not cam or not part then return false end
-    rayParams.FilterDescendantsInstances = charFilter()
+    local list = charFilter()
+    if extra then
+        local copy = {}
+        for i, v in ipairs(list) do copy[i] = v end
+        copy[#copy + 1] = extra
+        rayParams.FilterDescendantsInstances = copy
+    else
+        rayParams.FilterDescendantsInstances = list
+    end
     local origin = cam.CFrame.Position
     local res = workspace:Raycast(origin, part.Position - origin, rayParams)
     return res == nil
@@ -208,7 +264,7 @@ local function scanTarget()
 
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LP and not (cfg.aim.teamcheck and sameParty(plr)) and not sameRoleBlocked(plr) then
-            local char = aliveChar(plr)
+            local char, hum = aliveChar(plr)
             if char then
                 local part = aimPart(char, cfg.aim.part)
                 if part then
@@ -217,7 +273,11 @@ local function scanTarget()
                     if dist > 1 then
                         local ang = math.deg(math.acos(math.clamp(look:Dot(delta.Unit), -1, 1)))
                         if cfg.aim.fov >= 360 or ang <= cfg.aim.fov then
-                            local ok = cfg.aim.wallbang or not cfg.aim.wallcheck or visibleFromCamera(part)
+                            -- a seated player is wrapped in the car hull, so test
+                            -- line of sight with that car excluded
+                            local seated = hum and hum.SeatPart ~= nil
+                            local ok = cfg.aim.wallbang or not cfg.aim.wallcheck
+                                or visibleFromCamera(part, seated and carOf(part) or nil)
                             if ok then
                                 local score
                                 if cfg.aim.mode == "Nearest" then
@@ -282,6 +342,12 @@ end
 -- wallbang rewrites the packet too, not just target picking: the client's own
 -- raycast stops at the wall and reports the wall instance, so claiming the
 -- player instead is what makes the shot penetrate.
+--
+-- args[5] (carHit) has to be rewritten as well. a seated player sits inside the
+-- car hull, so the client converts that shot into car-local space and lets
+-- CarHit re-cast through the hull. leaving the old tuple in place keeps the
+-- server resolving against the car body, which is exactly why a target in a
+-- vehicle could not be hit before.
 function RR.rewriteShoot(args)
     if type(args) ~= "table" or args[1] ~= "shoot" then return args end
 
@@ -289,17 +355,22 @@ function RR.rewriteShoot(args)
         local part = targetPart()
         if part then
             local pos = part.Position
+            local origin = args[2]
+            local car = cfg.aim.vehicles and carOf(part) or nil
+            local carHit = car and carHitFor(car, origin, pos) or false
+
             -- pellet lists are plain tables; a single hit is a Vector3 (typeof
             -- "Vector3", never "table"), so this split is unambiguous.
             if typeof(args[3]) == "table" then
                 for i = 1, #args[3] do args[3][i] = pos end
+                for i = 1, #args[4] do args[4][i] = part end
+                if type(args[5]) == "table" then
+                    for i = 1, #args[5] do args[5][i] = carHit end
+                end
             else
                 args[3] = pos
-            end
-            if typeof(args[4]) == "table" then
-                for i = 1, #args[4] do args[4][i] = part end
-            else
                 args[4] = part
+                args[5] = carHit or nil
             end
         end
     end
@@ -326,15 +397,19 @@ local function installHook()
                 if args[1] == "shoot" then
                     RR.rewriteShoot(args)
 
+                    -- burst: every extra packet goes out in this same frame when
+                    -- the delay is 0, which is the default. spawning one task per
+                    -- packet and waiting in it only spread the shots out, so the
+                    -- server saw them as separate (rate limited) shots.
                     if cfg.rapid.enabled and cfg.rapid.count > 1 then
-                        for i = 2, cfg.rapid.count do
-                            task.spawn(function()
-                                if cfg.rapid.delay > 0 then
-                                    task.wait(cfg.rapid.delay * (i - 1))
-                                end
+                        local count = cfg.rapid.count
+                        local delay = cfg.rapid.delay
+                        task.spawn(function()
+                            for _ = 2, count do
+                                if delay > 0 then task.wait(delay) end
                                 pcall(old, self, unpackFn(args, 1, n))
-                            end)
-                        end
+                            end
+                        end)
                     end
 
                     return old(self, unpackFn(args, 1, n))
@@ -421,13 +496,22 @@ end
 RR.applyAccuracy = applyAccuracy
 
 -- ============================================================================
--- auto reload / fast reload
+-- auto reload / instant reload
 -- ============================================================================
--- CombatClient reads reloadTime from the same Config table (require cache), so
--- dividing it shortens the reload it runs locally. auto reload sends the very
--- same "reload" packet the game sends; the server writes RRMag_N back and the
--- client mirrors it, so no local state is faked.
+-- CombatClient reads reloadTime from the same Config table (require cache) and
+-- refills the mag in its own task.delay(reloadTime), so shortening that number
+-- is the reload. Shotguns additionally pace each shell with shells.castTime, so
+-- those timings are scaled by the same factor.
+--
+-- The server owns the real ammo count: it writes RRMag_N back and the client
+-- mirrors it, so a reload the server rejects simply reverts the HUD instead of
+-- desyncing. That is also why instant reload can still be refused server side.
 local WeaponConfig, reloadOrig = nil, nil
+
+-- the game drives its reload animation and mag refill off these numbers, and a
+-- 0 would divide by zero in the HUD's reload progress ((now - t) / reloadTime),
+-- so instant is a small epsilon rather than literally 0.
+local RELOAD_INSTANT = 0.05
 
 local function loadWeaponConfig()
     if WeaponConfig then return WeaponConfig end
@@ -442,15 +526,70 @@ local function applyReload()
     if not conf then return false end
     reloadOrig = reloadOrig or {}
     local speed = math.max(1, cfg.reload.speed)
+
     for name, def in pairs(conf) do
-        if type(def) == "table" and type(def.reloadTime) == "number" then
-            if reloadOrig[name] == nil then reloadOrig[name] = def.reloadTime end
-            def.reloadTime = cfg.reload.fast and reloadOrig[name] / speed or reloadOrig[name]
+        if type(def) == "table" then
+            reloadOrig[name] = reloadOrig[name] or {}
+            local o = reloadOrig[name]
+
+            local function tune(key, value)
+                if type(value) ~= "number" then return nil end
+                if o[key] == nil then o[key] = value end
+                if cfg.reload.instant then
+                    return math.min(o[key], RELOAD_INSTANT)
+                elseif cfg.reload.fast then
+                    return o[key] / speed
+                end
+                return o[key]
+            end
+
+            if def.reloadTime ~= nil then def.reloadTime = tune("reloadTime", def.reloadTime) end
+
+            -- shotguns load shell by shell, each paced by these timings
+            local shells = def.shells
+            if type(shells) == "table" then
+                for _, k in ipairs({ "preTime", "castTime", "postTime" }) do
+                    if shells[k] ~= nil then shells[k] = tune(k, shells[k]) end
+                end
+            end
         end
     end
     return true
 end
 RR.applyReload = applyReload
+
+-- ============================================================================
+-- rapid fire
+-- ============================================================================
+-- Duplicating the packet alone is weak: the game's own fire loop is gated by
+-- Config[weapon].rr.cd (`local v183 = v182.rr and v182.rr.cd or 60 / v182.rpm`),
+-- so it keeps re-arming at the stock rate and the duplicates land in the same
+-- rejected window. Dividing that cd raises the real rate of fire; the hook's
+-- burst then stacks on top of it.
+local rapidOrig = nil
+
+local function applyRapid()
+    local conf = loadWeaponConfig()
+    if not conf then return false end
+    rapidOrig = rapidOrig or {}
+
+    for name, def in pairs(conf) do
+        local rr = type(def) == "table" and def.rr
+        if type(rr) == "table" and type(rr.cd) == "number" then
+            rapidOrig[name] = rapidOrig[name] or { cd = rr.cd, rpm = def.rpm }
+            local o = rapidOrig[name]
+            if cfg.rapid.enabled and cfg.rapid.count > 1 then
+                rr.cd = o.cd / cfg.rapid.count
+                if type(def.rpm) == "number" then def.rpm = 60 / rr.cd end
+            else
+                rr.cd = o.cd
+                if type(def.rpm) == "number" then def.rpm = o.rpm end
+            end
+        end
+    end
+    return true
+end
+RR.applyRapid = applyRapid
 
 local reloadAt = -math.huge
 
@@ -472,6 +611,10 @@ RR.autoReloadStep = autoReloadStep
 -- fire the shoot packet ourselves instead of simulating a mouse click. same
 -- shape CombatClient:fire() sends: ("shoot", origin, hitPos, hitInstance, car)
 -- ============================================================================
+-- damage is computed server side from the weapon Config and the hit part; the
+-- packet carries no damage value. rapid fire is the only real lever, and it is
+-- applied in the namecall hook, which also catches this call - so send exactly
+-- one packet here or it would multiply twice.
 local function shootDirect(part)
     if not Combat or not part or not part.Parent then return false end
     local origin
@@ -485,8 +628,11 @@ local function shootDirect(part)
         if not cam then return false end
         origin = cam.CFrame.Position
     end
+    -- same tuple CombatClient builds when the hit target is inside a vehicle
+    local car = cfg.aim.vehicles and carOf(part) or nil
+    local carHit = car and carHitFor(car, origin, part.Position) or nil
     return (pcall(function()
-        Combat:FireServer("shoot", origin, part.Position, part, nil)
+        Combat:FireServer("shoot", origin, part.Position, part, carHit)
     end))
 end
 RR.shootDirect = shootDirect
@@ -1273,6 +1419,17 @@ local function buildUI()
     })
 
     aimTab:CreateToggle({
+        name = "Vehicles",
+        description = "Aim at players sitting in cars. Rebuilds the car hit payload so the shot resolves against the passenger, not the hull.",
+        flag = "aim_vehicles",
+        value = cfg.aim.vehicles,
+        callback = function(v)
+            cfg.aim.vehicles = v
+            installHook()
+        end,
+    })
+
+    aimTab:CreateToggle({
         name = "Party check",
         description = "Skip your party, not your team. Criminals still shoot criminals; cops skip cops.",
         flag = "aim_party",
@@ -1461,30 +1618,27 @@ local function buildUI()
     -- --------------------------------------------------------------- combat
     local combatTab = window:CreateTab({ name = "Combat" })
 
-    combatTab:CreateSection({ name = "Rapid fire" })
+    combatTab:CreateSection({ name = "Damage" })
 
-    combatTab:CreateToggle({
-        name = "Enable rapid fire",
-        description = "Sends the same shoot packet several times per shot.",
-        flag = "rapid_on",
-        value = cfg.rapid.enabled,
+    combatTab:CreateSlider({
+        name = "Damage multiplier",
+        description = "The packet carries no damage value - the server computes it. This divides the weapon's fire cooldown and sends the shot that many times, so it multiplies packets per second. 1x = off.",
+        range = { 1, 10 },
+        increment = 1,
+        value = cfg.rapid.count,
+        suffix = "x",
+        flag = "rapid_count",
         callback = function(v)
-            cfg.rapid.enabled = v
+            cfg.rapid.count = v
+            cfg.rapid.enabled = v > 1
+            applyRapid()
             installHook()
         end,
     })
 
     combatTab:CreateSlider({
-        name = "Shots per click",
-        range = { 2, 10 },
-        increment = 1,
-        value = cfg.rapid.count,
-        flag = "rapid_count",
-        callback = function(v) cfg.rapid.count = v end,
-    })
-
-    combatTab:CreateSlider({
         name = "Delay between",
+        description = "0 ms sends the whole burst in the same frame, which is the strongest and the most obvious.",
         range = { 0, 200 },
         increment = 5,
         value = math.floor(cfg.rapid.delay * 1000),
@@ -1567,12 +1721,28 @@ local function buildUI()
     })
 
     combatTab:CreateToggle({
+        name = "Instant reload",
+        description = "Reload finishes immediately. Sets reloadTime and every shell timing to the smallest safe value; the server still owns the real ammo count.",
+        flag = "reload_instant",
+        value = cfg.reload.instant,
+        callback = function(v)
+            cfg.reload.instant = v
+            if v then
+                cfg.reload.fast = false
+                cfg.reload.speed = 1
+            end
+            applyReload()
+        end,
+    })
+
+    combatTab:CreateToggle({
         name = "Fast reload",
-        description = "Divides every weapon's reloadTime by the multiplier below.",
+        description = "Divides every weapon's reloadTime and shell timings by the multiplier below. Ignored while Instant reload is on.",
         flag = "reload_fast",
         value = cfg.reload.fast,
         callback = function(v)
             cfg.reload.fast = v
+            if v then cfg.reload.instant = false end
             applyReload()
         end,
     })
@@ -1708,7 +1878,11 @@ local function buildUI()
             cfg.accuracy.nospread, cfg.accuracy.norecoil = false, false
             applyAccuracy()
             cfg.reload.fast = false
+            cfg.reload.instant = false
             applyReload()
+            cfg.rapid.enabled = false
+            cfg.rapid.count = 1
+            applyRapid()
             cfg.alerts.enabled = false
             for k in pairs(proxSeen) do proxSeen[k] = nil end
             setFullbright(false)
