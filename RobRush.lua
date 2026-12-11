@@ -205,6 +205,7 @@ local function scanTarget()
     return bestPart
 end
 aim.scan = scanTarget
+RR.scanTarget = scanTarget
 
 -- cached target part for the shoot hook (cheap read, never raycasts there)
 local function targetPart()
@@ -491,7 +492,9 @@ local function autoLootStep()
     local now = os.clock()
     local taken = 0
     for _, node in ipairs(lootNodes()) do
-        if node.Parent and now - (lootCooldown[node] or 0) > 3 then
+        -- -inf, not 0: os.clock() starts near zero, so a plain 0 default would
+        -- block every node for the first 3 s of the session.
+        if node.Parent and now - (lootCooldown[node] or -math.huge) > 3 then
             local pos = nodePos(node)
             if pos and (pos - root.Position).Magnitude <= cfg.loot.range then
                 lootCooldown[node] = now
@@ -513,6 +516,9 @@ local function autoLootStep()
     return taken
 end
 RR.takeNow = autoLootStep
+RR.lootNodes = lootNodes
+RR.nodePos = nodePos
+RR.nodePrompt = nodePrompt
 RR.prompts = prompts
 
 -- ============================================================================

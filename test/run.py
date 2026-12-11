@@ -35,9 +35,13 @@ def run_mock():
     print(out)
     checks = [
         "LOADED_OK",
+        "loot fired prompt=true",
+        "loot hold zeroed=true",
+        "loot los off=true",
         "rewrite pos=true inst=true",
         "rewrite multi=true",
         "passthrough=true",
+        "scanTarget=true name=Head",
         "render ok=true",
         "installHook=false",
     ]

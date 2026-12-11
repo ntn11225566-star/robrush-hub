@@ -99,6 +99,13 @@ typeof = function(v)
     return type(v)
 end
 
+-- Roblox's math.clamp, absent from vanilla Lua
+math.clamp = math.clamp or function(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
 -- services
 local services = {}
 local function svc(name, tbl)
@@ -108,12 +115,18 @@ end
 
 local players = {}
 local lp = inst("Player", "LocalPlayer")
-lp.Character = nil
 lp.GetAttribute = function(self, k) return self._attrs[k] end
 lp.SetAttribute = function(self, k, v) self._attrs[k] = v end
 lp.GetAttributeChangedSignal = function() return { Connect = function() end } end
 lp.CharacterAdded = { Connect = function() end }
 lp.WaitForChild = function() return nil end
+
+local lpChar = inst("Model", "LPChar")
+local lpRoot = inst("Part", "HumanoidRootPart"); lpRoot.Position = Vector3.new(0, 3, 0)
+lpRoot.CFrame = CFrame.new(Vector3.new(0, 3, 0))
+local lpHum = inst("Humanoid", "Humanoid"); lpHum.Health = 100; lpHum.MaxHealth = 100
+lpChar:Add(lpRoot); lpChar:Add(lpHum)
+lp.Character = lpChar
 players[1] = lp
 
 local RS = inst("ReplicatedStorage", "ReplicatedStorage")
@@ -131,21 +144,6 @@ RS.FindFirstChild = function(self, n)
     return nil
 end
 
-local tagged = { RRLootNode = {}, RRPickup = {} }
-local lootNode = inst("Model", "LootNode")
-lootNode.Position = Vector3.new(10, 3, 10)
-local promptAt = inst("Attachment", "RRLootPromptAt")
-local lootPrompt = inst("ProximityPrompt", "RRLootPrompt")
-lootPrompt.HoldDuration = 0.6
-lootPrompt.RequiresLineOfSight = true
-lootPrompt.MaxActivationDistance = 6
-lootPrompt.InputHoldBegin = function() say("PROMPT_BEGIN") end
-lootPrompt.InputHoldEnd = function() say("PROMPT_END") end
-promptAt:Add(lootPrompt)
-lootNode:Add(promptAt)
-lootNode.FindFirstChildWhichIsA = function(self, c) return self.Position and { Position = self.Position } or nil end
-tagged.RRLootNode[1] = lootNode
-
 local cam = inst("Camera", "Camera")
 cam.CFrame = CFrame.new(Vector3.new(0, 5, 0))
 cam.ViewportSize = Vector2.new(1280, 720)
@@ -155,6 +153,35 @@ local workspaceObj = inst("Workspace", "Workspace")
 workspaceObj.CurrentCamera = cam
 workspaceObj.DescendantAdded = { Connect = function() end }
 workspaceObj.Raycast = function(self, o, d, params) return nil end
+
+local tagged = { RRLootNode = {}, RRPickup = {} }
+local lootNode = inst("Model", "LootNode")
+lootNode.Position = Vector3.new(10, 3, 10)
+workspaceObj:Add(lootNode)
+local promptAt = inst("Attachment", "RRLootPromptAt")
+local lootPrompt = inst("ProximityPrompt", "RRLootPrompt")
+lootPrompt.HoldDuration = 0.6
+lootPrompt.RequiresLineOfSight = true
+lootPrompt.MaxActivationDistance = 6
+lootPrompt.InputHoldBegin = function() say("PROMPT_BEGIN") end
+lootPrompt.InputHoldEnd = function() say("PROMPT_END") end
+promptAt:Add(lootPrompt)
+lootNode:Add(promptAt)
+tagged.RRLootNode[1] = lootNode
+
+-- second player, dead ahead of the camera at 40 studs
+local other = inst("Player", "Criminal1")
+other:SetAttribute("RRRole", "Criminal")
+local char = inst("Model", "Criminal1Char")
+local head = inst("Part", "Head"); head.Position = Vector3.new(0, 5, -40)
+local torso = inst("Part", "UpperTorso"); torso.Position = Vector3.new(0, 3, -40)
+local legs = inst("Part", "LeftUpperLeg"); legs.Position = Vector3.new(0, 1, -40)
+local hrp2 = inst("Part", "HumanoidRootPart"); hrp2.Position = Vector3.new(0, 3, -40)
+local hum = inst("Humanoid", "Humanoid"); hum.Health = 100; hum.MaxHealth = 100
+char:Add(head); char:Add(torso); char:Add(legs); char:Add(hrp2); char:Add(hum)
+workspaceObj:Add(char)
+other.Character = char
+players[2] = other
 
 svc("Players", {
     LocalPlayer = lp,
@@ -211,6 +238,13 @@ RR.cfg.loot.range = 500
 local ok, err = pcall(function() RR.takeNow() end)
 say("loot pcall ok=" .. tostring(ok) .. " err=" .. tostring(err))
 
+-- the loot node prompt must actually have been driven
+local fired = false
+for _, l in ipairs(log) do if l == "PROMPT_END" then fired = true end end
+say("loot fired prompt=" .. tostring(fired))
+say("loot hold zeroed=" .. tostring(lootPrompt.HoldDuration == 0))
+say("loot los off=" .. tostring(lootPrompt.RequiresLineOfSight == false))
+
 -- silent aim rewrite: a target part set by hand must replace hit pos + instance
 local fakePart = { Position = Vector3.new(1, 2, 3), Name = "Head", Parent = true }
 RR.cfg.aim.silent = true
@@ -229,9 +263,12 @@ local other = { "reload" }
 RR.rewriteShoot(other)
 say("passthrough=" .. tostring(#other == 1 and other[1] == "reload"))
 
--- exercise the aim scan with no other players
-local part = RR.scanTarget and RR.scanTarget()
-say("scanTarget=" .. tostring(part))
+-- exercise the aim scan: the second player sits dead ahead, FOV 360
+RR.cfg.aim.fov = 360
+RR.cfg.aim.part = "Head"
+RR.cfg.aim.wallbang = true
+local part = RR.scanTarget()
+say("scanTarget=" .. tostring(part ~= nil) .. " name=" .. tostring(part and part.Name))
 
 -- esp render pass (no Drawing in the mock, must be a no-op)
 RR.cfg.esp.enabled = true
