@@ -326,14 +326,23 @@ say("shootDirect fired=" .. tostring(#combatSent == before + 1))
 say("shootDirect packet=" .. tostring(sent and sent[1] == "shoot" and sent[4] == shotPart))
 say("shootDirect no mouse=" .. tostring(mouseCalls == 0))
 
--- role colours: red criminal, blue police, white civilian
+-- role colours: red criminal, blue police, white civilian. the second return is
+-- the Drawing alpha: 0 when visible, faint when behind a wall.
 local crim = { GetAttribute = function(_, k) if k == "RRRole" then return "Criminal" end end }
 local cop = { GetAttribute = function(_, k) if k == "RRRole" then return "Police" end end }
 local civ = { GetAttribute = function(_, k) if k == "RRRole" then return "Civilian" end end }
-local cr, cp, cv = RR.espColors(crim, true), RR.espColors(cop, true), RR.espColors(civ, true)
+local cr, ca = RR.espColors(crim, true)
+local cp, cpa = RR.espColors(cop, true)
+local cv, cva = RR.espColors(civ, true)
 say("color criminal=" .. tostring(cr.R > 0.9 and cr.G < 0.3 and cr.B < 0.3))
 say("color police=" .. tostring(cp.B > 0.9 and cp.R < 0.4))
 say("color civilian=" .. tostring(cv.R > 0.99 and cv.G > 0.99 and cv.B > 0.99))
+say("alpha visible=" .. tostring(ca == 0 and cpa == 0 and cva == 0))
+local _, hiddenA = RR.espColors(crim, false)
+say("alpha hidden=" .. tostring(hiddenA and hiddenA > 0.3))
+-- hidden keeps the same hue, only opacity drops
+local hiddenC = RR.espColors(crim, false)
+say("hidden keeps hue=" .. tostring(hiddenC.R == cr.R and hiddenC.G == cr.G))
 
 -- hitbox expander: scale up, restore exactly, and re-grow without stacking
 local otherChar = other.Character

@@ -656,10 +656,13 @@ local ROLE_COLORS = {
     Civilian = Color3.fromRGB(255, 255, 255),
 }
 
+-- role decides the hue; visibility decides opacity + thickness. returns the
+-- colour and the Drawing alpha to use: solid and thick when in the open, faint
+-- and thin behind a wall. dimming the rgb alone was unreadable at a glance.
+local HIDDEN_ALPHA = 0.55
 local function espColors(plr, vis)
     local c = ROLE_COLORS[roleOf(plr)] or Color3.fromRGB(255, 255, 255)
-    if vis then return c end
-    return Color3.new(c.R * 0.4, c.G * 0.4, c.B * 0.4)
+    return c, (vis and 0 or HIDDEN_ALPHA)
 end
 RR.espColors = espColors
 
@@ -807,13 +810,15 @@ local function updatePlayerESP(plr, o, cam)
         vis = true
     end
 
-    local color = espColors(plr, vis)
+    local color, alpha = espColors(plr, vis)
 
     if cfg.esp.box then
         o.box.Visible = true
         o.box.Position = Vector2.new(x, y)
         o.box.Size = Vector2.new(width, height)
         o.box.Color = color
+        o.box.Transparency = alpha
+        o.box.Thickness = vis and 2 or 1
     else
         o.box.Visible = false
     end
@@ -826,9 +831,11 @@ local function updatePlayerESP(plr, o, cam)
         o.healthBg.Position = Vector2.new(barX, y)
         o.healthBg.Size = Vector2.new(barW, height)
         o.healthBg.Color = Color3.new(0, 0, 0)
+        o.healthBg.Transparency = alpha
         o.health.Visible = true
         o.health.Position = Vector2.new(barX, y + height * (1 - hp))
         o.health.Size = Vector2.new(barW, height * hp)
+        o.health.Transparency = alpha
         o.health.Color = Color3.fromRGB(
             math.floor(255 * (1 - hp)),
             math.floor(255 * hp),
@@ -844,7 +851,8 @@ local function updatePlayerESP(plr, o, cam)
         o.name.Text = plr.Name
         o.name.Position = Vector2.new(x + width / 2, y - 16)
         o.name.Color = color
-        o.name.Size = 14
+        o.name.Size = vis and 14 or 13
+        o.name.Transparency = alpha
     else
         o.name.Visible = false
     end
@@ -864,6 +872,7 @@ local function updatePlayerESP(plr, o, cam)
         o.info.Text = table.concat(bits, " | ")
         o.info.Position = Vector2.new(x + width / 2, y + height + 4)
         o.info.Color = color
+        o.info.Transparency = alpha
     else
         o.info.Visible = false
     end
@@ -874,6 +883,8 @@ local function updatePlayerESP(plr, o, cam)
         o.tracer.From = Vector2.new(screen.X / 2, screen.Y)
         o.tracer.To = Vector2.new(x + width / 2, y + height)
         o.tracer.Color = color
+        o.tracer.Transparency = alpha
+        o.tracer.Thickness = vis and 2 or 1
     else
         o.tracer.Visible = false
     end
@@ -894,6 +905,8 @@ local function updatePlayerESP(plr, o, cam)
                         line.From = Vector2.new(pa.X, pa.Y)
                         line.To = Vector2.new(pb.X, pb.Y)
                         line.Color = color
+                        line.Transparency = alpha
+                        line.Thickness = vis and 2 or 1
                     end
                 end
             end
@@ -910,14 +923,16 @@ local function updatePlayerESP(plr, o, cam)
             h.Name = "RRChams"
             h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
             h.FillColor = color
-            h.FillTransparency = 0.55
+            h.FillTransparency = math.max(alpha, 0.35)
             h.OutlineColor = color
-            h.OutlineTransparency = 0
+            h.OutlineTransparency = alpha
             h.Parent = char
             o.highlight = h
         else
             o.highlight.FillColor = color
+            o.highlight.FillTransparency = math.max(alpha, 0.35)
             o.highlight.OutlineColor = color
+            o.highlight.OutlineTransparency = alpha
         end
     elseif o.highlight then
         pcall(function() o.highlight:Destroy() end)

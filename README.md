@@ -26,14 +26,22 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/ntn11225566-star/robr
 
 Player box, name, health bar, distance, role, weapon, tracer, skeleton, chams.
 
-**Wall check** colours every element by line of sight. Colour comes from the
+**Wall check** decides how every element is drawn. Colour comes from the
 player's role: **red = criminal**, **blue = police**, **white = civilian**.
-Behind a wall the same colour is drawn at 40% brightness, so you can still tell
-who it is. Every character is excluded from the ray filter, so another player
-standing in front of your target is not counted as cover - only the map is.
-Checks are staggered to one per player per 150 ms and only run for players
-already on screen. Needs the executor's `Drawing` library; without it the ESP
-silently does nothing instead of erroring.
+Visibility changes weight, not hue, so the role stays readable at a glance:
+
+| | visible | behind a wall |
+|---|---|---|
+| alpha | 0 (solid) | 0.55 (faint) |
+| box / tracer / bones | 2 px | 1 px |
+| name | 14 px | 13 px |
+| chams outline | solid | faint |
+
+Every character is excluded from the ray filter, so another player standing in
+front of your target is not counted as cover - only the map is. Checks are
+staggered to one per player per 150 ms and only run for players already on
+screen. Needs the executor's `Drawing` library; without it the ESP silently
+does nothing instead of erroring.
 
 Refresh rate is a slider (10-60 Hz) and there is a max-distance cut-off.
 
