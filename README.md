@@ -59,7 +59,11 @@ swapped. The camera never moves, so nothing looks off in third person.
   target is valid. It never touches your mouse - no `mouse1click`, no
   `VirtualUser`, nothing the game or your cursor can see.
 - **Wallbang** ignores geometry when picking a target.
-- **Party check** skips teammates (`RRParty` attribute).
+- **Party check** skips your party only (`RRParty` attribute, the same id the
+  game's own `partyOf()` reads). It is not a team filter: a criminal can still
+  shoot another criminal, only cops are protected from cops.
+- **Skip fellow cops** stops the aim from locking onto Police while you are
+  Police. Whether a bullet hurts them is decided server side.
 - **Target priority** crosshair angle or nearest.
 
 ### No spread / no recoil (Combat)

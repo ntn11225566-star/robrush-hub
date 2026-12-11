@@ -158,7 +158,14 @@ gunFeel._module = {
 }
 require = function(mod) return mod._module end
 local inventory = inst("RemoteEvent", "Inventory")
-local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat); weapons:Add(gunFeel)
+-- weapon Config: reloadTime is what fast reload divides
+local wconfig = inst("ModuleScript", "Config")
+wconfig._module = {
+    rc556_m1 = { kind = "gun", reloadTime = 2.467 },
+    dp9_m1 = { kind = "gun", reloadTime = 2 },
+    Fists = { kind = "melee" },
+}
+local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat); weapons:Add(gunFeel); weapons:Add(wconfig)
 local chrFolder = inst("Folder", "RobRushCharacter"); chrFolder:Add(inventory)
 RS:Add(weapons); RS:Add(chrFolder)
 RS.WaitForChild = function(self, n)
@@ -344,6 +351,33 @@ say("alpha hidden=" .. tostring(hiddenA and hiddenA > 0.3))
 local hiddenC = RR.espColors(crim, false)
 say("hidden keeps hue=" .. tostring(hiddenC.R == cr.R and hiddenC.G == cr.G))
 
+-- party vs team. RRParty is an opt-in party id, RRRole is the spawned team.
+-- "" and nil both mean "no party" and must never match.
+local function fakePlr(role, party)
+    return { GetAttribute = function(_, k)
+        if k == "RRRole" then return role end
+        if k == "RRParty" then return party end
+    end }
+end
+lp:SetAttribute("RRParty", "")
+say("party empty no match=" .. tostring(RR.sameParty(fakePlr("Criminal", "")) == false))
+lp:SetAttribute("RRParty", "abc")
+say("party match=" .. tostring(RR.sameParty(fakePlr("Criminal", "abc")) == true))
+say("party diff=" .. tostring(RR.sameParty(fakePlr("Criminal", "xyz")) == false))
+
+-- criminal vs criminal is fair game; police vs police is not
+lp:SetAttribute("RRRole", "Criminal")
+RR.cfg.aim.policecheck = true
+say("civ can kill civ=" .. tostring(RR.sameRoleBlocked(fakePlr("Criminal")) == false))
+lp:SetAttribute("RRRole", "Police")
+say("cop blocked cop=" .. tostring(RR.sameRoleBlocked(fakePlr("Police")) == true))
+say("cop can kill crim=" .. tostring(RR.sameRoleBlocked(fakePlr("Criminal")) == false))
+RR.cfg.aim.policecheck = false
+say("cop check off=" .. tostring(RR.sameRoleBlocked(fakePlr("Police")) == false))
+RR.cfg.aim.policecheck = true
+lp:SetAttribute("RRRole", "Criminal")
+lp:SetAttribute("RRParty", nil)
+
 -- hitbox expander: scale up, restore exactly, and re-grow without stacking
 local otherChar = other.Character
 RR.cfg.hitbox.scale = 2
@@ -355,6 +389,19 @@ say("hitbox no stack=" .. tostring(head.Size.X == 2))
 RR.shrinkHitboxes()
 say("hitbox restored=" .. tostring(head.Size.X == 1 and head.Size.Y == 1))
 RR.cfg.hitbox.enabled = false
+
+-- proximity alert: fires once on approach, not every tick
+RR.cfg.alerts.enabled = true
+RR.cfg.alerts.range = 60
+RR.cfg.alerts.party = false
+say("alert fired=" .. tostring(RR.proximityStep() == 1))
+say("alert no spam=" .. tostring(RR.proximityStep() == 0))
+-- out of range re-arms the entry
+RR.cfg.alerts.range = 10
+RR.proximityStep()
+RR.cfg.alerts.range = 60
+say("alert rearmed=" .. tostring(RR.proximityStep() == 1))
+RR.cfg.alerts.enabled = false
 
 -- no spread / no recoil patch the GunFeel module the game itself calls
 local gf = gunFeel._module
@@ -375,6 +422,31 @@ RR.cfg.accuracy.nospread = false
 RR.cfg.accuracy.norecoil = false
 RR.applyAccuracy()
 say("accuracy restored=" .. tostring(gf.SPREAD_EASE == 0.9 and gf.recoilStep().X == 5 and gf.kickStep() == 7))
+
+-- fast reload divides reloadTime on the Config table the game itself reads
+local wc = wconfig._module
+RR.cfg.reload.fast = true
+RR.cfg.reload.speed = 4
+say("reload applied=" .. tostring(RR.applyReload()))
+say("fast reload=" .. tostring(math.abs(wc.rc556_m1.reloadTime - 2.467 / 4) < 1e-9))
+RR.cfg.reload.speed = 2
+RR.applyReload()
+say("fast reload rescale=" .. tostring(math.abs(wc.rc556_m1.reloadTime - 2.467 / 2) < 1e-9))
+RR.cfg.reload.fast = false
+RR.applyReload()
+say("reload restored=" .. tostring(wc.rc556_m1.reloadTime == 2.467 and wc.dp9_m1.reloadTime == 2))
+
+-- auto reload: only fires when the equipped mag is at or below the threshold
+lp:SetAttribute("RRWeaponSlot", 0)
+lp:SetAttribute("RRMag_0", 12)
+RR.cfg.reload.threshold = 5
+local before = #combatSent
+say("autoreload idle=" .. tostring(RR.autoReloadStep() == false and #combatSent == before))
+lp:SetAttribute("RRMag_0", 3)
+say("autoreload fired=" .. tostring(RR.autoReloadStep() == true))
+local last = combatSent[#combatSent]
+say("autoreload packet=" .. tostring(last[1] == "reload"))
+say("autoreload cooldown=" .. tostring(RR.autoReloadStep() == false))
 
 -- hook install without getrawmetatable must fail soft, not throw
 local ok3 = RR.installHook()

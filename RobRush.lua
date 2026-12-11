@@ -52,6 +52,7 @@ local cfg = {
         part = "Head",
         fov = 360,
         teamcheck = true,
+        policecheck = true,
         wallbang = false,
         mode = "Crosshair",
         rate = 12,
@@ -77,6 +78,17 @@ local cfg = {
     accuracy = {
         nospread = false,
         norecoil = false,
+    },
+    reload = {
+        auto = false,
+        fast = false,
+        speed = 3,
+        threshold = 0,
+    },
+    alerts = {
+        enabled = false,
+        range = 60,
+        party = true,
     },
 }
 RR.cfg = cfg
@@ -106,14 +118,29 @@ local function aliveChar(plr)
     return char, hum, hrp
 end
 
+-- mirrors the game's own partyOf(): RRParty is an id string and "" counts as
+-- no party. without the "" guard two party-less players would compare equal
+-- and the check would skip the whole server.
 local function sameParty(plr)
     local mine = LP:GetAttribute("RRParty")
-    return mine ~= nil and mine == plr:GetAttribute("RRParty")
+    if type(mine) ~= "string" or mine == "" then return false end
+    return mine == plr:GetAttribute("RRParty")
 end
 
 local function roleOf(plr)
     return plr:GetAttribute("RRRole")
 end
+
+-- party and team are different. RRParty is an opt-in group id; RRRole is the
+-- team the server spawned you on. criminals hurt each other freely, police do
+-- not hurt police. only that role pair is skipped, and only on the client: the
+-- server still decides whether a bullet actually lands.
+local function sameRoleBlocked(plr)
+    if not cfg.aim.policecheck then return false end
+    return roleOf(LP) == "Police" and roleOf(plr) == "Police"
+end
+RR.sameParty = sameParty
+RR.sameRoleBlocked = sameRoleBlocked
 
 -- ============================================================================
 -- raycast / visibility
@@ -180,7 +207,7 @@ local function scanTarget()
     local best, bestPart, bestScore = nil, nil, math.huge
 
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP and not (cfg.aim.teamcheck and sameParty(plr)) then
+        if plr ~= LP and not (cfg.aim.teamcheck and sameParty(plr)) and not sameRoleBlocked(plr) then
             local char = aliveChar(plr)
             if char then
                 local part = aimPart(char, cfg.aim.part)
@@ -392,6 +419,54 @@ local function applyAccuracy()
     return true
 end
 RR.applyAccuracy = applyAccuracy
+
+-- ============================================================================
+-- auto reload / fast reload
+-- ============================================================================
+-- CombatClient reads reloadTime from the same Config table (require cache), so
+-- dividing it shortens the reload it runs locally. auto reload sends the very
+-- same "reload" packet the game sends; the server writes RRMag_N back and the
+-- client mirrors it, so no local state is faked.
+local WeaponConfig, reloadOrig = nil, nil
+
+local function loadWeaponConfig()
+    if WeaponConfig then return WeaponConfig end
+    pcall(function()
+        WeaponConfig = require(RS:WaitForChild("RobRushWeapons", 20):WaitForChild("Config", 20))
+    end)
+    return WeaponConfig
+end
+
+local function applyReload()
+    local conf = loadWeaponConfig()
+    if not conf then return false end
+    reloadOrig = reloadOrig or {}
+    local speed = math.max(1, cfg.reload.speed)
+    for name, def in pairs(conf) do
+        if type(def) == "table" and type(def.reloadTime) == "number" then
+            if reloadOrig[name] == nil then reloadOrig[name] = def.reloadTime end
+            def.reloadTime = cfg.reload.fast and reloadOrig[name] / speed or reloadOrig[name]
+        end
+    end
+    return true
+end
+RR.applyReload = applyReload
+
+local reloadAt = -math.huge
+
+local function autoReloadStep()
+    if not Combat then return false end
+    local slot = LP:GetAttribute("RRWeaponSlot")
+    if slot == nil then return false end
+    local mag = LP:GetAttribute("RRMag_" .. slot)
+    if mag == nil or mag > cfg.reload.threshold then return false end
+    local char = LP.Character
+    if char and char:GetAttribute("RRReloading") then return false end
+    if os.clock() - reloadAt < 0.4 then return false end
+    reloadAt = os.clock()
+    return (pcall(function() Combat:FireServer("reload") end))
+end
+RR.autoReloadStep = autoReloadStep
 
 -- ============================================================================
 -- fire the shoot packet ourselves instead of simulating a mouse click. same
@@ -633,6 +708,54 @@ local function arrestNearest()
     notify("arrest", ("triggered on %s"):format(best.Name))
 end
 RR.arrestNearest = arrestNearest
+
+-- ============================================================================
+-- proximity alerts
+-- ============================================================================
+-- fires a notification once per player on approach, then again only after they
+-- leave and come back (or after the re-arm timer). no remote calls, purely local
+-- distance math, so the guard has nothing to see.
+local proxSeen = {}
+
+local function proximityStep()
+    if not cfg.alerts.enabled then return 0 end
+    local root = hrp()
+    if not root then return 0 end
+
+    local myPos = root.Position
+    local hits = 0
+    local now = os.clock()
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local char, _, theirRoot = aliveChar(plr)
+            if char then
+                local dist = (theirRoot.Position - myPos).Magnitude
+                local skip = cfg.alerts.party and sameParty(plr)
+                if not skip and dist <= cfg.alerts.range then
+                    if not proxSeen[plr] then
+                        proxSeen[plr] = now
+                        hits = hits + 1
+                        local role = roleOf(plr) or "?"
+                        notify(
+                            "player nearby",
+                            ("%s (%s) - %dm"):format(plr.Name, role, math.floor(dist))
+                        )
+                    end
+                else
+                    proxSeen[plr] = nil
+                end
+            else
+                proxSeen[plr] = nil
+            end
+        end
+    end
+
+    -- no pruning needed: a rejoin hands back a new Player object, so a stale key
+    -- simply never matches again.
+    return hits
+end
+RR.proximityStep = proximityStep
 
 -- ============================================================================
 -- ESP (Drawing API)
@@ -1151,10 +1274,18 @@ local function buildUI()
 
     aimTab:CreateToggle({
         name = "Party check",
-        description = "Skip teammates.",
+        description = "Skip your party, not your team. Criminals still shoot criminals; cops skip cops.",
         flag = "aim_party",
         value = cfg.aim.teamcheck,
         callback = function(v) cfg.aim.teamcheck = v end,
+    })
+
+    aimTab:CreateToggle({
+        name = "Skip fellow cops",
+        description = "When you are Police, never lock onto another Police.",
+        flag = "aim_police",
+        value = cfg.aim.policecheck,
+        callback = function(v) cfg.aim.policecheck = v end,
     })
 
     aimTab:CreateDropdown({
@@ -1295,6 +1426,38 @@ local function buildUI()
         end,
     })
 
+    visTab:CreateSection({ name = "Proximity alerts" })
+
+    visTab:CreateToggle({
+        name = "Alert when someone is near",
+        description = "Notification with name, role and distance the moment a player enters range.",
+        flag = "alert_enabled",
+        value = cfg.alerts.enabled,
+        callback = function(v)
+            cfg.alerts.enabled = v
+            if not v then
+                for k in pairs(proxSeen) do proxSeen[k] = nil end
+            end
+        end,
+    })
+
+    visTab:CreateSlider({
+        name = "Alert range",
+        range = { 10, 300 },
+        increment = 5,
+        value = cfg.alerts.range,
+        suffix = "m",
+        flag = "alert_range",
+        callback = function(v) cfg.alerts.range = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Ignore party",
+        flag = "alert_party",
+        value = cfg.alerts.party,
+        callback = function(v) cfg.alerts.party = v end,
+    })
+
     -- --------------------------------------------------------------- combat
     local combatTab = window:CreateTab({ name = "Combat" })
 
@@ -1380,6 +1543,50 @@ local function buildUI()
         callback = function(v)
             cfg.accuracy.norecoil = v
             applyAccuracy()
+        end,
+    })
+
+    combatTab:CreateSection({ name = "Reload" })
+
+    combatTab:CreateToggle({
+        name = "Auto reload",
+        description = "Sends the reload as soon as the equipped mag hits the threshold.",
+        flag = "reload_auto",
+        value = cfg.reload.auto,
+        callback = function(v) cfg.reload.auto = v end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Auto reload at",
+        range = { 0, 20 },
+        increment = 1,
+        value = cfg.reload.threshold,
+        suffix = " rounds",
+        flag = "reload_threshold",
+        callback = function(v) cfg.reload.threshold = v end,
+    })
+
+    combatTab:CreateToggle({
+        name = "Fast reload",
+        description = "Divides every weapon's reloadTime by the multiplier below.",
+        flag = "reload_fast",
+        value = cfg.reload.fast,
+        callback = function(v)
+            cfg.reload.fast = v
+            applyReload()
+        end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Reload speed",
+        range = { 1, 10 },
+        increment = 0.5,
+        value = cfg.reload.speed,
+        suffix = "x",
+        flag = "reload_speed",
+        callback = function(v)
+            cfg.reload.speed = v
+            if cfg.reload.fast then applyReload() end
         end,
     })
 
@@ -1500,6 +1707,10 @@ local function buildUI()
             shrinkAll()
             cfg.accuracy.nospread, cfg.accuracy.norecoil = false, false
             applyAccuracy()
+            cfg.reload.fast = false
+            applyReload()
+            cfg.alerts.enabled = false
+            for k in pairs(proxSeen) do proxSeen[k] = nil end
             setFullbright(false)
         end,
     })
@@ -1523,6 +1734,8 @@ local shootAccum = 0
 local promptAccum = 0
 local lootAccum = 0
 local hitboxAccum = 0
+local alertAccum = 0
+local reloadAccum = 0
 
 RunService.RenderStepped:Connect(function(dt)
     -- aim target, cheap: rescan every frame but only when needed
@@ -1574,6 +1787,24 @@ RunService.RenderStepped:Connect(function(dt)
         if hitboxAccum >= 0.5 then
             hitboxAccum = 0
             pcall(growHitboxes)
+        end
+    end
+
+    -- proximity alerts, 4x a second is plenty for a walk-in trigger
+    if cfg.alerts.enabled then
+        alertAccum = alertAccum + dt
+        if alertAccum >= 0.25 then
+            alertAccum = 0
+            pcall(proximityStep)
+        end
+    end
+
+    -- auto reload: check 10x a second, the remote has its own cooldown guard
+    if cfg.reload.auto then
+        reloadAccum = reloadAccum + dt
+        if reloadAccum >= 0.1 then
+            reloadAccum = 0
+            pcall(autoReloadStep)
         end
     end
 end)
