@@ -43,6 +43,15 @@ def run_mock():
         "passthrough=true",
         "scanTarget=true name=Head",
         "render ok=true",
+        "shootDirect fired=true",
+        "shootDirect packet=true",
+        "shootDirect no mouse=true",
+        "color criminal=true",
+        "color police=true",
+        "color civilian=true",
+        "hitbox grew=true",
+        "hitbox no stack=true",
+        "hitbox restored=true",
         "installHook=false",
     ]
     missing = [c for c in checks if c not in out]

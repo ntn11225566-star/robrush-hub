@@ -6,7 +6,10 @@ local function say(...) log[#log + 1] = table.concat({ ... }, " ") end
 
 local function inst(class, name)
     local o = { ClassName = class, Name = name or class, _children = {}, _attrs = {} }
-    function o:IsA(c) return self.ClassName == c or c == "Instance" end
+    function o:IsA(c)
+        if c == "BasePart" then return self.ClassName == "Part" or self.ClassName == "BasePart" end
+        return self.ClassName == c or c == "Instance"
+    end
     function o:FindFirstChild(n, rec)
         for _, ch in ipairs(self._children) do if ch.Name == n then return ch end end
         if rec then
@@ -16,6 +19,9 @@ local function inst(class, name)
             end
         end
         return nil
+    end
+    function o:WaitForChild(n)
+        return self:FindFirstChild(n)
     end
     function o:FindFirstChildWhichIsA(c) return nil end
     function o:FindFirstChildOfClass(c)
@@ -106,6 +112,12 @@ math.clamp = math.clamp or function(v, lo, hi)
     return v
 end
 
+-- any mouse simulation must be counted: autoshoot is not allowed to use it
+mouseCalls = 0
+mouse1click = function() mouseCalls = mouseCalls + 1 end
+mouse1press = function() mouseCalls = mouseCalls + 1 end
+mouse1release = function() mouseCalls = mouseCalls + 1 end
+
 -- services
 local services = {}
 local function svc(name, tbl)
@@ -131,6 +143,8 @@ players[1] = lp
 
 local RS = inst("ReplicatedStorage", "ReplicatedStorage")
 local combat = inst("RemoteEvent", "Combat")
+local combatSent = {}
+combat.FireServer = function(self, ...) combatSent[#combatSent + 1] = { ... } end
 local inventory = inst("RemoteEvent", "Inventory")
 local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat)
 local chrFolder = inst("Folder", "RobRushCharacter"); chrFolder:Add(inventory)
@@ -173,10 +187,10 @@ tagged.RRLootNode[1] = lootNode
 local other = inst("Player", "Criminal1")
 other:SetAttribute("RRRole", "Criminal")
 local char = inst("Model", "Criminal1Char")
-local head = inst("Part", "Head"); head.Position = Vector3.new(0, 5, -40)
-local torso = inst("Part", "UpperTorso"); torso.Position = Vector3.new(0, 3, -40)
-local legs = inst("Part", "LeftUpperLeg"); legs.Position = Vector3.new(0, 1, -40)
-local hrp2 = inst("Part", "HumanoidRootPart"); hrp2.Position = Vector3.new(0, 3, -40)
+local head = inst("Part", "Head"); head.Position = Vector3.new(0, 5, -40); head.Size = Vector3.new(1, 1, 1)
+local torso = inst("Part", "UpperTorso"); torso.Position = Vector3.new(0, 3, -40); torso.Size = Vector3.new(1, 1, 1)
+local legs = inst("Part", "LeftUpperLeg"); legs.Position = Vector3.new(0, 1, -40); legs.Size = Vector3.new(1, 1, 1)
+local hrp2 = inst("Part", "HumanoidRootPart"); hrp2.Position = Vector3.new(0, 3, -40); hrp2.Size = Vector3.new(1, 1, 1)
 local hum = inst("Humanoid", "Humanoid"); hum.Health = 100; hum.MaxHealth = 100
 char:Add(head); char:Add(torso); char:Add(legs); char:Add(hrp2); char:Add(hum)
 workspaceObj:Add(char)
@@ -276,6 +290,36 @@ if _G.__RENDER then
     local ok2, err2 = pcall(_G.__RENDER, 0.033)
     say("render ok=" .. tostring(ok2) .. " err=" .. tostring(err2))
 end
+
+-- autoshoot must not touch the mouse: it has to send the shoot packet itself
+local shotPart = RR.scanTarget()
+local before = #combatSent
+RR.shootDirect(shotPart)
+local sent = combatSent[#combatSent]
+say("shootDirect fired=" .. tostring(#combatSent == before + 1))
+say("shootDirect packet=" .. tostring(sent and sent[1] == "shoot" and sent[4] == shotPart))
+say("shootDirect no mouse=" .. tostring(mouseCalls == 0))
+
+-- role colours: red criminal, blue police, white civilian
+local crim = { GetAttribute = function(_, k) if k == "RRRole" then return "Criminal" end end }
+local cop = { GetAttribute = function(_, k) if k == "RRRole" then return "Police" end end }
+local civ = { GetAttribute = function(_, k) if k == "RRRole" then return "Civilian" end end }
+local cr, cp, cv = RR.espColors(crim, true), RR.espColors(cop, true), RR.espColors(civ, true)
+say("color criminal=" .. tostring(cr.R > 0.9 and cr.G < 0.3 and cr.B < 0.3))
+say("color police=" .. tostring(cp.B > 0.9 and cp.R < 0.4))
+say("color civilian=" .. tostring(cv.R > 0.99 and cv.G > 0.99 and cv.B > 0.99))
+
+-- hitbox expander: scale up, restore exactly, and re-grow without stacking
+local otherChar = other.Character
+RR.cfg.hitbox.scale = 2
+RR.cfg.hitbox.enabled = true
+RR.growHitboxes()
+say("hitbox grew=" .. tostring(head.Size.X == 2 and head.Size.Y == 2))
+RR.growHitboxes()
+say("hitbox no stack=" .. tostring(head.Size.X == 2))
+RR.shrinkHitboxes()
+say("hitbox restored=" .. tostring(head.Size.X == 1 and head.Size.Y == 1))
+RR.cfg.hitbox.enabled = false
 
 -- hook install without getrawmetatable must fail soft, not throw
 local ok3 = RR.installHook()

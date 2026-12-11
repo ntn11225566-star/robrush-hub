@@ -70,6 +70,10 @@ local cfg = {
         jump = 50,
         applyspeed = false,
     },
+    hitbox = {
+        enabled = false,
+        scale = 2,
+    },
 }
 RR.cfg = cfg
 
@@ -312,40 +316,27 @@ end
 RR.installHook = installHook
 
 -- ============================================================================
--- input simulation (auto shoot)
+-- fire the shoot packet ourselves instead of simulating a mouse click. same
+-- shape CombatClient:fire() sends: ("shoot", origin, hitPos, hitInstance, car)
 -- ============================================================================
-local function getInput(name)
-    local ok, fn = pcall(function() return getfenv()[name] end)
-    if ok and typeof(fn) == "function" then return fn end
-    if typeof(getgenv) == "function" then
-        ok, fn = pcall(function() return getgenv()[name] end)
-        if ok and typeof(fn) == "function" then return fn end
+local function shootDirect(part)
+    if not Combat or not part or not part.Parent then return false end
+    local origin
+    local char = LP.Character
+    if char then
+        local head = char:FindFirstChild("Head")
+        if head then origin = head.Position end
     end
-    return nil
+    if not origin then
+        local cam = workspace.CurrentCamera
+        if not cam then return false end
+        origin = cam.CFrame.Position
+    end
+    return (pcall(function()
+        Combat:FireServer("shoot", origin, part.Position, part, nil)
+    end))
 end
-
-local m1click = getInput("mouse1click")
-local m1press = getInput("mouse1press")
-local m1release = getInput("mouse1release")
-
-local function click()
-    if m1click then
-        pcall(m1click)
-        return true
-    end
-    if m1press then
-        pcall(m1press)
-        task.wait(0.02)
-        if m1release then pcall(m1release) end
-        return true
-    end
-    local ok, vu = pcall(function() return game:GetService("VirtualUser") end)
-    if ok and vu then
-        local okc = pcall(function() vu:ClickButton1(Vector2.new(0, 0)) end)
-        if okc then return true end
-    end
-    return false
-end
+RR.shootDirect = shootDirect
 
 -- ============================================================================
 -- teleport
@@ -579,12 +570,20 @@ end
 
 local esp = { objs = {}, nextCheck = {} }
 
-local function espColors(vis)
-    if vis then
-        return Color3.fromRGB(60, 255, 120)
-    end
-    return Color3.fromRGB(255, 255, 255)
+-- role decides the hue, line of sight only dims it: red = criminal,
+-- blue = police, white = civilian. behind a wall = same colour, 40% as bright.
+local ROLE_COLORS = {
+    Criminal = Color3.fromRGB(255, 60, 60),
+    Police = Color3.fromRGB(70, 150, 255),
+    Civilian = Color3.fromRGB(255, 255, 255),
+}
+
+local function espColors(plr, vis)
+    local c = ROLE_COLORS[roleOf(plr)] or Color3.fromRGB(255, 255, 255)
+    if vis then return c end
+    return Color3.new(c.R * 0.4, c.G * 0.4, c.B * 0.4)
 end
+RR.espColors = espColors
 
 local function makeESP()
     local o = {}
@@ -730,7 +729,7 @@ local function updatePlayerESP(plr, o, cam)
         vis = true
     end
 
-    local color = espColors(vis)
+    local color = espColors(plr, vis)
 
     if cfg.esp.box then
         o.box.Visible = true
@@ -882,6 +881,50 @@ Players.PlayerRemoving:Connect(function(plr)
 end)
 
 -- ============================================================================
+-- hitbox expander
+-- ============================================================================
+-- grows the local copy of every other player's parts. the client's own shot
+-- raycast (GunFeel.castPellet) runs against these replicas, so a bigger target
+-- is easier to hit; the server still sees the original sizes.
+local hitboxOrig = {}
+
+local function shrinkAll()
+    for part, size in pairs(hitboxOrig) do
+        if part.Parent then pcall(function() part.Size = size end) end
+    end
+    hitboxOrig = {}
+end
+RR.shrinkHitboxes = shrinkAll
+
+local function growHitboxes()
+    local scale = cfg.hitbox.scale
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local char = plr.Character
+            if char then
+                for _, d in ipairs(char:GetDescendants()) do
+                    if d:IsA("BasePart") and not hitboxOrig[d] then
+                        hitboxOrig[d] = d.Size
+                        pcall(function()
+                            d.Size = d.Size * scale
+                        end)
+                    end
+                end
+            end
+        end
+    end
+end
+RR.growHitboxes = growHitboxes
+
+local function applyHitbox()
+    if not cfg.hitbox.enabled then
+        if next(hitboxOrig) then shrinkAll() end
+        return
+    end
+    growHitboxes()
+end
+
+-- ============================================================================
 -- misc
 -- ============================================================================
 local origLighting = nil
@@ -986,7 +1029,7 @@ local function buildUI()
 
     aimTab:CreateToggle({
         name = "Auto shoot",
-        description = "Clicks for you the moment a target is valid.",
+        description = "Sends the shot packet itself when a target is visible. Your mouse is never touched.",
         flag = "aim_autoshoot",
         value = cfg.aim.autoshoot,
         callback = function(v) cfg.aim.autoshoot = v end,
@@ -1030,10 +1073,10 @@ local function buildUI()
 
     aimTab:CreateButton({
         name = "Test shot",
-        description = "One manual click at the current target.",
+        description = "One silent shot at the current target. No mouse involved.",
         callback = function()
-            if scanTarget() then
-                click()
+            local part = scanTarget()
+            if part and shootDirect(part) then
                 notify("aim", "shot sent at " .. aim.target.Name)
             else
                 notify("aim", "no target")
@@ -1191,6 +1234,35 @@ local function buildUI()
         callback = function(v) cfg.rapid.delay = v / 1000 end,
     })
 
+    combatTab:CreateSection({ name = "Hitbox expander" })
+
+    combatTab:CreateToggle({
+        name = "Enable hitbox expander",
+        description = "Scales other players' parts up on your client. Easier to hit, including with silent aim.",
+        flag = "hitbox_on",
+        value = cfg.hitbox.enabled,
+        callback = function(v)
+            cfg.hitbox.enabled = v
+            applyHitbox()
+        end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Hitbox scale",
+        range = { 1, 10 },
+        increment = 0.5,
+        value = cfg.hitbox.scale,
+        suffix = "x",
+        flag = "hitbox_scale",
+        callback = function(v)
+            cfg.hitbox.scale = v
+            if cfg.hitbox.enabled then
+                shrinkAll()
+                growHitboxes()
+            end
+        end,
+    })
+
     -- ----------------------------------------------------------------- loot
     local lootTab = window:CreateTab({ name = "Loot" })
 
@@ -1305,6 +1377,7 @@ local function buildUI()
             if getgenv then getgenv().RR_LOADED = nil end
             if RR.window then pcall(function() RR.window:Unload() end) end
             for _, o in pairs(esp.objs) do destroyESP(o) end
+            shrinkAll()
             setFullbright(false)
         end,
     })
@@ -1327,6 +1400,7 @@ local espAccum = 0
 local shootAccum = 0
 local promptAccum = 0
 local lootAccum = 0
+local hitboxAccum = 0
 
 RunService.RenderStepped:Connect(function(dt)
     -- aim target, cheap: rescan every frame but only when needed
@@ -1347,8 +1421,9 @@ RunService.RenderStepped:Connect(function(dt)
         shootAccum = shootAccum + dt
         if shootAccum >= 1 / math.max(1, cfg.aim.rate) then
             shootAccum = 0
+            -- send the shoot packet directly; no mouse input at all
             if aim.part and aim.part.Parent then
-                click()
+                shootDirect(aim.part)
             end
         end
     end
@@ -1368,6 +1443,15 @@ RunService.RenderStepped:Connect(function(dt)
         if lootAccum >= 1 then
             lootAccum = 0
             task.spawn(function() pcall(autoLootStep) end)
+        end
+    end
+
+    -- hitbox: re-grow on a slow tick so respawned characters are covered too
+    if cfg.hitbox.enabled then
+        hitboxAccum = hitboxAccum + dt
+        if hitboxAccum >= 0.5 then
+            hitboxAccum = 0
+            pcall(growHitboxes)
         end
     end
 end)
