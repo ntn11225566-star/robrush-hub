@@ -1,0 +1,1374 @@
+--[[
+    ROB RUSH - client hub
+    loadstring(game:HttpGet("https://raw.githubusercontent.com/ntn11225566-star/robrush-hub/main/RobRush.lua"))()
+
+    menu  : Rayfield Gen2 (https://sirius.menu/gen2)
+    toggle: INSERT   |   unload: END
+
+    Built against place 106029229464386 / 134478737307892 dumps.
+    Remotes used: RobRushWeapons.Combat, RobRushCharacter.Inventory,
+    ProximityPromptService, CollectionService tags RRLootNode / RRPickup.
+]]
+
+if getgenv and getgenv().RR_LOADED then
+    return
+end
+if getgenv then getgenv().RR_LOADED = true end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local CS = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
+local LP = Players.LocalPlayer
+local unpackFn = table.unpack or unpack
+
+local RR = {}
+_G.RR = RR
+
+-- ============================================================================
+-- config
+-- ============================================================================
+local cfg = {
+    esp = {
+        enabled = false,
+        box = true,
+        name = true,
+        health = true,
+        distance = true,
+        role = true,
+        weapon = true,
+        tracer = true,
+        skeleton = false,
+        chams = false,
+        wallcheck = true,
+        maxdist = 800,
+        rate = 30,
+    },
+    aim = {
+        silent = false,
+        autoshoot = false,
+        part = "Head",
+        fov = 360,
+        teamcheck = true,
+        wallbang = false,
+        mode = "Crosshair",
+        rate = 12,
+    },
+    rapid = { enabled = false, count = 3, delay = 0.03 },
+    loot = {
+        auto = false,
+        range = 150,
+        blink = true,
+        instant = false,
+        promptdist = 60,
+    },
+    misc = {
+        fullbright = false,
+        walkspeed = 16,
+        jump = 50,
+        applyspeed = false,
+    },
+}
+RR.cfg = cfg
+
+-- ============================================================================
+-- helpers
+-- ============================================================================
+local function notify(title, content)
+    if RR.window then
+        pcall(function()
+            RR.window:Notify({ title = title, content = content, duration = 5 })
+        end)
+    else
+        pcall(function() print(("[ROBRUSH] %s - %s"):format(title, tostring(content))) end)
+    end
+end
+RR.notify = notify
+
+local function aliveChar(plr)
+    local char = plr.Character
+    if not char or not char.Parent then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    if char:GetAttribute("RRState") == "Dead" then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    return char, hum, hrp
+end
+
+local function sameParty(plr)
+    local mine = LP:GetAttribute("RRParty")
+    return mine ~= nil and mine == plr:GetAttribute("RRParty")
+end
+
+local function roleOf(plr)
+    return plr:GetAttribute("RRRole")
+end
+
+-- ============================================================================
+-- raycast / visibility
+-- ============================================================================
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+-- every character is excluded, so only the map can block a check. a player
+-- standing in front of your target is not cover.
+local espFrame = 0
+local filterCache, filterFrame = nil, -1
+local function charFilter()
+    if filterFrame == espFrame then return filterCache end
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then list[#list + 1] = p.Character end
+    end
+    if workspace.CurrentCamera then list[#list + 1] = workspace.CurrentCamera end
+    filterCache, filterFrame = list, espFrame
+    return list
+end
+
+-- white = wall between you and them, green = clear line of sight
+local function visibleFromCamera(part)
+    local cam = workspace.CurrentCamera
+    if not cam or not part then return false end
+    rayParams.FilterDescendantsInstances = charFilter()
+    local origin = cam.CFrame.Position
+    local res = workspace:Raycast(origin, part.Position - origin, rayParams)
+    return res == nil
+end
+
+-- ============================================================================
+-- aim target
+-- ============================================================================
+local aim = { target = nil, part = nil, at = 0 }
+
+local function aimPart(char, mode)
+    if mode == "Head" then
+        return char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+    elseif mode == "Torso" then
+        return char:FindFirstChild("UpperTorso")
+            or char:FindFirstChild("LowerTorso")
+            or char:FindFirstChild("HumanoidRootPart")
+    elseif mode == "Legs" then
+        return char:FindFirstChild("LeftUpperLeg")
+            or char:FindFirstChild("RightUpperLeg")
+            or char:FindFirstChild("HumanoidRootPart")
+    end
+    local pool = {}
+    for _, n in ipairs({ "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart" }) do
+        local p = char:FindFirstChild(n)
+        if p then pool[#pool + 1] = p end
+    end
+    return pool[math.random(1, math.max(1, #pool))]
+end
+
+local function scanTarget()
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local camPos = cam.CFrame.Position
+    local look = cam.CFrame.LookVector
+    local best, bestPart, bestScore = nil, nil, math.huge
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and not (cfg.aim.teamcheck and sameParty(plr)) then
+            local char = aliveChar(plr)
+            if char then
+                local part = aimPart(char, cfg.aim.part)
+                if part then
+                    local delta = part.Position - camPos
+                    local dist = delta.Magnitude
+                    if dist > 1 then
+                        local ang = math.deg(math.acos(math.clamp(look:Dot(delta.Unit), -1, 1)))
+                        if cfg.aim.fov >= 360 or ang <= cfg.aim.fov then
+                            local ok = cfg.aim.wallbang or not cfg.aim.wallcheck or visibleFromCamera(part)
+                            if ok then
+                                local score
+                                if cfg.aim.mode == "Nearest" then
+                                    score = dist
+                                else
+                                    score = ang * 10 + dist * 0.01
+                                end
+                                if score < bestScore then
+                                    best, bestPart, bestScore = plr, part, score
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    aim.target, aim.part = best, bestPart
+    return bestPart
+end
+aim.scan = scanTarget
+
+-- cached target part for the shoot hook (cheap read, never raycasts there)
+local function targetPart()
+    if aim.part and aim.part.Parent then return aim.part end
+    return nil
+end
+aim.targetPart = targetPart
+
+-- let the aim scan (or a caller) pin a part without a full rescan
+function RR.setAimTarget(part)
+    aim.part = part
+end
+
+-- ============================================================================
+-- remotes
+-- ============================================================================
+local Combat, Inventory
+pcall(function()
+    local weapons = RS:WaitForChild("RobRushWeapons", 20)
+    if weapons then Combat = weapons:WaitForChild("Combat", 20) end
+    local chr = RS:WaitForChild("RobRushCharacter", 20)
+    if chr then Inventory = chr:WaitForChild("Inventory", 20) end
+end)
+
+local function fire(remote, ...)
+    if not remote then return end
+    local args = { ... }
+    local ok, err = pcall(function() remote:FireServer(unpackFn(args)) end)
+    if not ok then notify("remote failed", tostring(err)) end
+end
+
+-- ============================================================================
+-- hooks: silent aim + rapid fire
+-- ============================================================================
+-- pure: given the args of Combat:FireServer("shoot", ...), return the args to
+-- send. kept separate from the namecall hook so it is testable without an
+-- executor metatable.
+function RR.rewriteShoot(args)
+    if type(args) ~= "table" or args[1] ~= "shoot" then return args end
+
+    if cfg.aim.silent then
+        local part = targetPart()
+        if part then
+            local pos = part.Position
+            -- pellet lists are plain tables; a single hit is a Vector3 (typeof
+            -- "Vector3", never "table"), so this split is unambiguous.
+            if typeof(args[3]) == "table" then
+                for i = 1, #args[3] do args[3][i] = pos end
+            else
+                args[3] = pos
+            end
+            if typeof(args[4]) == "table" then
+                for i = 1, #args[4] do args[4][i] = part end
+            else
+                args[4] = part
+            end
+        end
+    end
+    return args
+end
+
+local hooked = false
+
+local function installHook()
+    if hooked or not Combat then return false end
+    if typeof(getrawmetatable) ~= "function" or typeof(setreadonly) ~= "function" then
+        return false
+    end
+    local ok = pcall(function()
+        local mt = getrawmetatable(game)
+        local old = mt.__namecall
+        if not old then return end
+        setreadonly(mt, false)
+        mt.__namecall = newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" and self == Combat then
+                local n = select("#", ...)
+                local args = { ... }
+                if args[1] == "shoot" then
+                    RR.rewriteShoot(args)
+
+                    if cfg.rapid.enabled and cfg.rapid.count > 1 then
+                        for i = 2, cfg.rapid.count do
+                            task.spawn(function()
+                                if cfg.rapid.delay > 0 then
+                                    task.wait(cfg.rapid.delay * (i - 1))
+                                end
+                                pcall(old, self, unpackFn(args, 1, n))
+                            end)
+                        end
+                    end
+
+                    return old(self, unpackFn(args, 1, n))
+                end
+            end
+            return old(self, ...)
+        end)
+        setreadonly(mt, true)
+    end)
+    hooked = ok
+    if not hooked then notify("hook failed", "executor blocks namecall hook") end
+    return hooked
+end
+RR.installHook = installHook
+
+-- ============================================================================
+-- input simulation (auto shoot)
+-- ============================================================================
+local function getInput(name)
+    local ok, fn = pcall(function() return getfenv()[name] end)
+    if ok and typeof(fn) == "function" then return fn end
+    if typeof(getgenv) == "function" then
+        ok, fn = pcall(function() return getgenv()[name] end)
+        if ok and typeof(fn) == "function" then return fn end
+    end
+    return nil
+end
+
+local m1click = getInput("mouse1click")
+local m1press = getInput("mouse1press")
+local m1release = getInput("mouse1release")
+
+local function click()
+    if m1click then
+        pcall(m1click)
+        return true
+    end
+    if m1press then
+        pcall(m1press)
+        task.wait(0.02)
+        if m1release then pcall(m1release) end
+        return true
+    end
+    local ok, vu = pcall(function() return game:GetService("VirtualUser") end)
+    if ok and vu then
+        local okc = pcall(function() vu:ClickButton1(Vector2.new(0, 0)) end)
+        if okc then return true end
+    end
+    return false
+end
+
+-- ============================================================================
+-- teleport
+-- ============================================================================
+local function hrp()
+    local char = LP.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function blinkTo(pos)
+    local root = hrp()
+    if not root then return nil end
+    local back = root.CFrame
+    root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+    return back
+end
+RR.blinkTo = blinkTo
+
+-- ============================================================================
+-- prompt overrides (instant interaction)
+-- ============================================================================
+local prompts = {}
+
+local function addPrompt(p)
+    if p:IsA("ProximityPrompt") then prompts[#prompts + 1] = p end
+end
+
+local function scanPrompts()
+    prompts = {}
+    local seen = {}
+    local function add(p)
+        if p and p:IsA("ProximityPrompt") and not seen[p] then
+            seen[p] = true
+            prompts[#prompts + 1] = p
+        end
+    end
+    for _, d in ipairs(workspace:GetDescendants()) do add(d) end
+    for _, tag in ipairs({ "RRLootNode", "RRPickup" }) do
+        for _, node in ipairs(CS:GetTagged(tag)) do
+            for _, d in ipairs(node:GetDescendants()) do add(d) end
+        end
+    end
+    RR.prompts = prompts
+end
+scanPrompts()
+workspace.DescendantAdded:Connect(addPrompt)
+
+local function promptPos(p)
+    local parent = p.Parent
+    if not parent then return nil end
+    if parent:IsA("Attachment") then return parent.WorldPosition end
+    if parent:IsA("BasePart") then return parent.Position end
+    if parent:IsA("Model") then return parent:GetPivot().Position end
+    return nil
+end
+
+local function applyPrompts()
+    local dist = cfg.loot.promptdist
+    for i = #prompts, 1, -1 do
+        local p = prompts[i]
+        if not p.Parent then
+            table.remove(prompts, i)
+        else
+            if p.MaxActivationDistance < dist then
+                p.MaxActivationDistance = dist
+            end
+            if p.RequiresLineOfSight then
+                p.RequiresLineOfSight = false
+            end
+            if p.HoldDuration > 0 then
+                p.HoldDuration = 0
+            end
+        end
+    end
+end
+
+local function triggerPrompt(p)
+    pcall(function()
+        p:InputHoldBegin()
+        task.wait(0.05)
+        p:InputHoldEnd()
+    end)
+end
+
+-- ============================================================================
+-- loot
+-- ============================================================================
+local lootCooldown = {}
+
+local function lootNodes()
+    local out = {}
+    for _, v in ipairs(CS:GetTagged("RRLootNode")) do out[#out + 1] = v end
+    for _, v in ipairs(CS:GetTagged("RRPickup")) do out[#out + 1] = v end
+    return out
+end
+
+local function nodePos(node)
+    if node:IsA("BasePart") then return node.Position end
+    local ok, pivot = pcall(function() return node:GetPivot().Position end)
+    if ok and pivot then return pivot end
+    local part = node:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position
+end
+
+-- the game's own container prompt sits under <node>.RRLootPromptAt.RRLootPrompt
+local function nodePrompt(node)
+    local at = node:FindFirstChild("RRLootPromptAt")
+    if at then
+        local p = at:FindFirstChild("RRLootPrompt")
+        if p and p:IsA("ProximityPrompt") then return p end
+    end
+    for _, d in ipairs(node:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and (d.Name == "RRLootPrompt" or d.Name == "RRPickupPrompt") then
+            return d
+        end
+    end
+    return nil
+end
+
+local function takeNode(node)
+    local prompt = nodePrompt(node)
+    if prompt then
+        if prompt.HoldDuration > 0 then prompt.HoldDuration = 0 end
+        prompt.RequiresLineOfSight = false
+        prompt.MaxActivationDistance = math.max(prompt.MaxActivationDistance, cfg.loot.promptdist)
+        triggerPrompt(prompt)
+        return true
+    end
+    -- no prompt (pickup already on the floor): ask the inventory to take all
+    if Inventory then
+        pcall(function()
+            Inventory:FireServer("flow", node, true)
+            Inventory:FireServer("takeall", node)
+            Inventory:FireServer("flow", node, false)
+        end)
+        return true
+    end
+    return false
+end
+
+local function autoLootStep()
+    local root = hrp()
+    if not root then return end
+    local now = os.clock()
+    local taken = 0
+    for _, node in ipairs(lootNodes()) do
+        if node.Parent and now - (lootCooldown[node] or 0) > 3 then
+            local pos = nodePos(node)
+            if pos and (pos - root.Position).Magnitude <= cfg.loot.range then
+                lootCooldown[node] = now
+                if cfg.loot.blink then
+                    local back = blinkTo(pos)
+                    task.wait(0.08)
+                    if takeNode(node) then taken = taken + 1 end
+                    task.wait(0.08)
+                    if back then
+                        local r = hrp()
+                        if r then r.CFrame = back end
+                    end
+                else
+                    if takeNode(node) then taken = taken + 1 end
+                end
+            end
+        end
+    end
+    return taken
+end
+RR.takeNow = autoLootStep
+RR.prompts = prompts
+
+-- ============================================================================
+-- arrest
+-- ============================================================================
+local function arrestNearest()
+    local root = hrp()
+    if not root then return end
+    local best, bestDist = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and not sameParty(plr) then
+            local char, _, hrp2 = aliveChar(plr)
+            if char and roleOf(plr) == "Criminal" then
+                local d = (hrp2.Position - root.Position).Magnitude
+                if d < bestDist then best, bestDist = char, d end
+            end
+        end
+    end
+    if not best then
+        notify("arrest", "no criminal in range")
+        return
+    end
+    local prompt
+    for _, d in ipairs(best:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and (d.Name == "RRArrest" or d.Name == "RRImprison") then
+            prompt = d
+            break
+        end
+    end
+    if not prompt then
+        notify("arrest", "target has no arrest prompt")
+        return
+    end
+    local pos = promptPos(prompt) or best:GetPivot().Position
+    local back = blinkTo(pos)
+    task.wait(0.1)
+    triggerPrompt(prompt)
+    task.wait(0.15)
+    if back then
+        local r = hrp()
+        if r then r.CFrame = back end
+    end
+    notify("arrest", ("triggered on %s"):format(best.Name))
+end
+RR.arrestNearest = arrestNearest
+
+-- ============================================================================
+-- ESP (Drawing API)
+-- ============================================================================
+local DRAW = (typeof(Drawing) == "table") and Drawing or nil
+local FONTS = DRAW and DRAW.Fonts or nil
+
+local function dnew(class)
+    if not DRAW then return nil end
+    local ok, obj = pcall(function() return DRAW.new(class) end)
+    return ok and obj or nil
+end
+
+local esp = { objs = {}, nextCheck = {} }
+
+local function espColors(vis)
+    if vis then
+        return Color3.fromRGB(60, 255, 120)
+    end
+    return Color3.fromRGB(255, 255, 255)
+end
+
+local function makeESP()
+    local o = {}
+    o.box = dnew("Square")
+    o.box.Thickness = 1
+    o.box.Filled = false
+    o.box.Transparency = 1
+    o.box.Color = Color3.new(1, 1, 1)
+    o.box.Visible = false
+
+    o.healthBg = dnew("Square")
+    o.healthBg.Thickness = 1
+    o.healthBg.Filled = false
+    o.healthBg.Transparency = 1
+    o.healthBg.Color = Color3.new(0, 0, 0)
+    o.healthBg.Visible = false
+
+    o.health = dnew("Square")
+    o.health.Thickness = 0
+    o.health.Filled = true
+    o.health.Transparency = 1
+    o.health.Color = Color3.fromRGB(60, 255, 120)
+    o.health.Visible = false
+
+    o.name = dnew("Text")
+    o.name.Center = true
+    o.name.Outline = true
+    o.name.Size = 14
+    o.name.Color = Color3.new(1, 1, 1)
+    o.name.Visible = false
+    if FONTS then o.name.Font = FONTS.UI or FONTS.Plex or 2 end
+
+    o.info = dnew("Text")
+    o.info.Center = true
+    o.info.Outline = true
+    o.info.Size = 13
+    o.info.Color = Color3.new(1, 1, 1)
+    o.info.Visible = false
+    if FONTS then o.info.Font = FONTS.UI or FONTS.Plex or 2 end
+
+    o.tracer = dnew("Line")
+    o.tracer.Thickness = 1
+    o.tracer.Transparency = 1
+    o.tracer.Color = Color3.new(1, 1, 1)
+    o.tracer.Visible = false
+
+    o.bones = {}
+    for i = 1, 20 do
+        local l = dnew("Line")
+        l.Thickness = 1
+        l.Transparency = 1
+        l.Color = Color3.new(1, 1, 1)
+        l.Visible = false
+        o.bones[i] = l
+    end
+
+    o.highlight = nil
+    return o
+end
+
+local SKELETON = {
+    { "Head", "UpperTorso" },
+    { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" },
+    { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" },
+    { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" },
+    { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" },
+    { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
+}
+
+local function hideESP(o)
+    for _, k in ipairs({ "box", "healthBg", "health", "name", "info", "tracer" }) do
+        if o[k] then o[k].Visible = false end
+    end
+    for _, l in ipairs(o.bones) do l.Visible = false end
+    if o.highlight then
+        pcall(function() o.highlight:Destroy() end)
+        o.highlight = nil
+    end
+end
+
+local function destroyESP(o)
+    hideESP(o)
+    for _, k in ipairs({ "box", "healthBg", "health", "name", "info", "tracer" }) do
+        if o[k] then pcall(function() o[k]:Remove() end) end
+    end
+    for _, l in ipairs(o.bones) do pcall(function() l:Remove() end) end
+end
+
+local function updatePlayerESP(plr, o, cam)
+    local char, hum, root = aliveChar(plr)
+    if not char then
+        hideESP(o)
+        return
+    end
+
+    local head = char:FindFirstChild("Head")
+    if not head then
+        hideESP(o)
+        return
+    end
+
+    local camPos = cam.CFrame.Position
+    local dist = (root.Position - camPos).Magnitude
+    if dist > cfg.esp.maxdist then
+        hideESP(o)
+        return
+    end
+
+    local topPos = head.Position + Vector3.new(0, 0.6, 0)
+    local botPos = root.Position - Vector3.new(0, 2.6, 0)
+
+    local top, onTop = cam:WorldToViewportPoint(topPos)
+    local bot, onBot = cam:WorldToViewportPoint(botPos)
+    if not (onTop or onBot) then
+        hideESP(o)
+        return
+    end
+
+    local height = math.abs(bot.Y - top.Y)
+    if height < 4 then height = 4 end
+    local width = height * 0.45
+    local x = top.X - width / 2
+    local y = top.Y
+
+    local now = os.clock()
+    local vis
+    if cfg.esp.wallcheck then
+        local nextAt = esp.nextCheck[plr] or 0
+        if now >= nextAt then
+            esp.nextCheck[plr] = now + 0.15
+            o.visible = visibleFromCamera(head)
+        end
+        vis = o.visible ~= false
+    else
+        vis = true
+    end
+
+    local color = espColors(vis)
+
+    if cfg.esp.box then
+        o.box.Visible = true
+        o.box.Position = Vector2.new(x, y)
+        o.box.Size = Vector2.new(width, height)
+        o.box.Color = color
+    else
+        o.box.Visible = false
+    end
+
+    if cfg.esp.health then
+        local hp = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
+        local barW = 3
+        local barX = x - barW - 3
+        o.healthBg.Visible = true
+        o.healthBg.Position = Vector2.new(barX, y)
+        o.healthBg.Size = Vector2.new(barW, height)
+        o.healthBg.Color = Color3.new(0, 0, 0)
+        o.health.Visible = true
+        o.health.Position = Vector2.new(barX, y + height * (1 - hp))
+        o.health.Size = Vector2.new(barW, height * hp)
+        o.health.Color = Color3.fromRGB(
+            math.floor(255 * (1 - hp)),
+            math.floor(255 * hp),
+            60
+        )
+    else
+        o.healthBg.Visible = false
+        o.health.Visible = false
+    end
+
+    if cfg.esp.name then
+        o.name.Visible = true
+        o.name.Text = plr.Name
+        o.name.Position = Vector2.new(x + width / 2, y - 16)
+        o.name.Color = color
+        o.name.Size = 14
+    else
+        o.name.Visible = false
+    end
+
+    if cfg.esp.distance or cfg.esp.role or cfg.esp.weapon then
+        local bits = {}
+        if cfg.esp.role then
+            local r = roleOf(plr)
+            if r then bits[#bits + 1] = r end
+        end
+        if cfg.esp.weapon then
+            local w = char:GetAttribute("Weapon")
+            if w and w ~= "" then bits[#bits + 1] = tostring(w) end
+        end
+        if cfg.esp.distance then bits[#bits + 1] = ("%dm"):format(math.floor(dist)) end
+        o.info.Visible = true
+        o.info.Text = table.concat(bits, " | ")
+        o.info.Position = Vector2.new(x + width / 2, y + height + 4)
+        o.info.Color = color
+    else
+        o.info.Visible = false
+    end
+
+    if cfg.esp.tracer then
+        local screen = cam.ViewportSize
+        o.tracer.Visible = true
+        o.tracer.From = Vector2.new(screen.X / 2, screen.Y)
+        o.tracer.To = Vector2.new(x + width / 2, y + height)
+        o.tracer.Color = color
+    else
+        o.tracer.Visible = false
+    end
+
+    if cfg.esp.skeleton then
+        local idx = 0
+        for _, pair in ipairs(SKELETON) do
+            local a = char:FindFirstChild(pair[1])
+            local b = char:FindFirstChild(pair[2])
+            if a and b then
+                local pa, oa = cam:WorldToViewportPoint(a.Position)
+                local pb, ob = cam:WorldToViewportPoint(b.Position)
+                if oa and ob then
+                    idx = idx + 1
+                    local line = o.bones[idx]
+                    if line then
+                        line.Visible = true
+                        line.From = Vector2.new(pa.X, pa.Y)
+                        line.To = Vector2.new(pb.X, pb.Y)
+                        line.Color = color
+                    end
+                end
+            end
+        end
+        for i = idx + 1, #o.bones do o.bones[i].Visible = false end
+    else
+        for _, l in ipairs(o.bones) do l.Visible = false end
+    end
+
+    if cfg.esp.chams then
+        if not o.highlight or o.highlight.Parent ~= char then
+            if o.highlight then pcall(function() o.highlight:Destroy() end) end
+            local h = Instance.new("Highlight")
+            h.Name = "RRChams"
+            h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            h.FillColor = color
+            h.FillTransparency = 0.55
+            h.OutlineColor = color
+            h.OutlineTransparency = 0
+            h.Parent = char
+            o.highlight = h
+        else
+            o.highlight.FillColor = color
+            o.highlight.OutlineColor = color
+        end
+    elseif o.highlight then
+        pcall(function() o.highlight:Destroy() end)
+        o.highlight = nil
+    end
+end
+
+local function updateESP()
+    if not DRAW then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    if not cfg.esp.enabled then
+        for _, o in pairs(esp.objs) do hideESP(o) end
+        return
+    end
+
+    espFrame = espFrame + 1
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local o = esp.objs[plr]
+            if not o then
+                o = makeESP()
+                esp.objs[plr] = o
+            end
+            updatePlayerESP(plr, o, cam)
+        end
+    end
+end
+
+Players.PlayerRemoving:Connect(function(plr)
+    local o = esp.objs[plr]
+    if o then
+        destroyESP(o)
+        esp.objs[plr] = nil
+    end
+    esp.nextCheck[plr] = nil
+end)
+
+-- ============================================================================
+-- misc
+-- ============================================================================
+local origLighting = nil
+
+local function setFullbright(on)
+    if on then
+        if not origLighting then
+            origLighting = {
+                Ambient = Lighting.Ambient,
+                OutdoorAmbient = Lighting.OutdoorAmbient,
+                Brightness = Lighting.Brightness,
+                ClockTime = Lighting.ClockTime,
+                FogEnd = Lighting.FogEnd,
+            }
+        end
+        Lighting.Ambient = Color3.new(1, 1, 1)
+        Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 14
+        Lighting.FogEnd = 100000
+    elseif origLighting then
+        Lighting.Ambient = origLighting.Ambient
+        Lighting.OutdoorAmbient = origLighting.OutdoorAmbient
+        Lighting.Brightness = origLighting.Brightness
+        Lighting.ClockTime = origLighting.ClockTime
+        Lighting.FogEnd = origLighting.FogEnd
+        origLighting = nil
+    end
+end
+
+local function applyMovement()
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if cfg.misc.applyspeed then
+        hum.WalkSpeed = cfg.misc.walkspeed
+        hum.UseJumpPower = true
+        hum.JumpPower = cfg.misc.jump
+    end
+end
+
+-- ============================================================================
+-- UI (Rayfield Gen2)
+-- ============================================================================
+local Rayfield
+local okRay = pcall(function()
+    Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+end)
+
+if not okRay or not Rayfield then
+    notify("ROBRUSH", "Rayfield failed to load - running headless")
+end
+
+local function buildUI()
+    if not Rayfield then return end
+
+    local window = Rayfield:CreateWindow({
+        name = "ROB RUSH",
+        subtitle = "hub",
+        sidebarLayout = true,
+        theme = "cobalt",
+        configuration = { autoSave = true, autoLoad = true, fileName = "RobRushHub" },
+    })
+    RR.window = window
+
+    -- ------------------------------------------------------------------ aim
+    local aimTab = window:CreateTab({ name = "Aim" })
+
+    aimTab:CreateSection({ name = "Silent aim" })
+
+    aimTab:CreateToggle({
+        name = "Enable silent aim",
+        description = "Rewrites the target inside the shoot packet. No camera movement.",
+        flag = "aim_silent",
+        value = cfg.aim.silent,
+        callback = function(v)
+            cfg.aim.silent = v
+            installHook()
+        end,
+    })
+
+    aimTab:CreateDropdown({
+        name = "Target bone",
+        options = { "Head", "Torso", "Legs", "Random" },
+        value = cfg.aim.part,
+        flag = "aim_part",
+        callback = function(v)
+            cfg.aim.part = (type(v) == "table") and v[1] or v
+        end,
+    })
+
+    aimTab:CreateSlider({
+        name = "FOV",
+        description = "360 = full circle, no angle limit.",
+        range = { 1, 360 },
+        increment = 1,
+        value = cfg.aim.fov,
+        suffix = "deg",
+        flag = "aim_fov",
+        callback = function(v) cfg.aim.fov = v end,
+    })
+
+    aimTab:CreateToggle({
+        name = "Auto shoot",
+        description = "Clicks for you the moment a target is valid.",
+        flag = "aim_autoshoot",
+        value = cfg.aim.autoshoot,
+        callback = function(v) cfg.aim.autoshoot = v end,
+    })
+
+    aimTab:CreateSlider({
+        name = "Auto shoot rate",
+        range = { 1, 30 },
+        increment = 1,
+        value = cfg.aim.rate,
+        suffix = "/s",
+        flag = "aim_rate",
+        callback = function(v) cfg.aim.rate = v end,
+    })
+
+    aimTab:CreateToggle({
+        name = "Wallbang",
+        description = "Ignore geometry when picking a target.",
+        flag = "aim_wallbang",
+        value = cfg.aim.wallbang,
+        callback = function(v) cfg.aim.wallbang = v end,
+    })
+
+    aimTab:CreateToggle({
+        name = "Party check",
+        description = "Skip teammates.",
+        flag = "aim_party",
+        value = cfg.aim.teamcheck,
+        callback = function(v) cfg.aim.teamcheck = v end,
+    })
+
+    aimTab:CreateDropdown({
+        name = "Target priority",
+        options = { "Crosshair", "Nearest" },
+        value = cfg.aim.mode,
+        flag = "aim_mode",
+        callback = function(v)
+            cfg.aim.mode = (type(v) == "table") and v[1] or v
+        end,
+    })
+
+    aimTab:CreateButton({
+        name = "Test shot",
+        description = "One manual click at the current target.",
+        callback = function()
+            if scanTarget() then
+                click()
+                notify("aim", "shot sent at " .. aim.target.Name)
+            else
+                notify("aim", "no target")
+            end
+        end,
+    })
+
+    -- -------------------------------------------------------------- visuals
+    local visTab = window:CreateTab({ name = "Visuals" })
+
+    visTab:CreateSection({ name = "Player ESP" })
+
+    visTab:CreateToggle({
+        name = "Enable ESP",
+        flag = "esp_enabled",
+        value = cfg.esp.enabled,
+        callback = function(v) cfg.esp.enabled = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Box",
+        flag = "esp_box",
+        value = cfg.esp.box,
+        callback = function(v) cfg.esp.box = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Name",
+        flag = "esp_name",
+        value = cfg.esp.name,
+        callback = function(v) cfg.esp.name = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Health bar",
+        flag = "esp_health",
+        value = cfg.esp.health,
+        callback = function(v) cfg.esp.health = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Distance",
+        flag = "esp_dist",
+        value = cfg.esp.distance,
+        callback = function(v) cfg.esp.distance = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Role",
+        flag = "esp_role",
+        value = cfg.esp.role,
+        callback = function(v) cfg.esp.role = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Weapon",
+        flag = "esp_weapon",
+        value = cfg.esp.weapon,
+        callback = function(v) cfg.esp.weapon = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Tracer",
+        flag = "esp_tracer",
+        value = cfg.esp.tracer,
+        callback = function(v) cfg.esp.tracer = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Skeleton",
+        flag = "esp_skel",
+        value = cfg.esp.skeleton,
+        callback = function(v) cfg.esp.skeleton = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Chams",
+        flag = "esp_chams",
+        value = cfg.esp.chams,
+        callback = function(v) cfg.esp.chams = v end,
+    })
+
+    visTab:CreateToggle({
+        name = "Wall check",
+        description = "White = behind a wall, green = clear line of sight.",
+        flag = "esp_wall",
+        value = cfg.esp.wallcheck,
+        callback = function(v) cfg.esp.wallcheck = v end,
+    })
+
+    visTab:CreateSlider({
+        name = "Max distance",
+        range = { 50, 3000 },
+        increment = 50,
+        value = cfg.esp.maxdist,
+        suffix = "m",
+        flag = "esp_maxdist",
+        callback = function(v) cfg.esp.maxdist = v end,
+    })
+
+    visTab:CreateSlider({
+        name = "ESP refresh",
+        range = { 10, 60 },
+        increment = 5,
+        value = cfg.esp.rate,
+        suffix = "hz",
+        flag = "esp_rate",
+        callback = function(v) cfg.esp.rate = v end,
+    })
+
+    visTab:CreateSection({ name = "World" })
+
+    visTab:CreateToggle({
+        name = "Fullbright",
+        flag = "misc_fullbright",
+        value = cfg.misc.fullbright,
+        callback = function(v)
+            cfg.misc.fullbright = v
+            setFullbright(v)
+        end,
+    })
+
+    -- --------------------------------------------------------------- combat
+    local combatTab = window:CreateTab({ name = "Combat" })
+
+    combatTab:CreateSection({ name = "Rapid fire" })
+
+    combatTab:CreateToggle({
+        name = "Enable rapid fire",
+        description = "Sends the same shoot packet several times per shot.",
+        flag = "rapid_on",
+        value = cfg.rapid.enabled,
+        callback = function(v)
+            cfg.rapid.enabled = v
+            installHook()
+        end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Shots per click",
+        range = { 2, 10 },
+        increment = 1,
+        value = cfg.rapid.count,
+        flag = "rapid_count",
+        callback = function(v) cfg.rapid.count = v end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Delay between",
+        range = { 0, 200 },
+        increment = 5,
+        value = math.floor(cfg.rapid.delay * 1000),
+        suffix = "ms",
+        flag = "rapid_delay",
+        callback = function(v) cfg.rapid.delay = v / 1000 end,
+    })
+
+    -- ----------------------------------------------------------------- loot
+    local lootTab = window:CreateTab({ name = "Loot" })
+
+    lootTab:CreateSection({ name = "Auto loot" })
+
+    lootTab:CreateToggle({
+        name = "Enable auto loot",
+        description = "Takes every loot node inside range.",
+        flag = "loot_auto",
+        value = cfg.loot.auto,
+        callback = function(v) cfg.loot.auto = v end,
+    })
+
+    lootTab:CreateToggle({
+        name = "Blink to node",
+        description = "Teleport in, take, teleport back.",
+        flag = "loot_blink",
+        value = cfg.loot.blink,
+        callback = function(v) cfg.loot.blink = v end,
+    })
+
+    lootTab:CreateSlider({
+        name = "Loot range",
+        range = { 10, 500 },
+        increment = 10,
+        value = cfg.loot.range,
+        suffix = "m",
+        flag = "loot_range",
+        callback = function(v) cfg.loot.range = v end,
+    })
+
+    lootTab:CreateSection({ name = "Interaction" })
+
+    lootTab:CreateToggle({
+        name = "Instant interaction",
+        description = "All prompts become instant, line-of-sight free, long range.",
+        flag = "loot_instant",
+        value = cfg.loot.instant,
+        callback = function(v) cfg.loot.instant = v end,
+    })
+
+    lootTab:CreateSlider({
+        name = "Prompt distance",
+        range = { 10, 500 },
+        increment = 10,
+        value = cfg.loot.promptdist,
+        suffix = "m",
+        flag = "loot_promptdist",
+        callback = function(v) cfg.loot.promptdist = v end,
+    })
+
+    lootTab:CreateButton({
+        name = "Take all loot now",
+        callback = function()
+            autoLootStep()
+            notify("loot", "takeall sent to every node in range")
+        end,
+    })
+
+    lootTab:CreateButton({
+        name = "Arrest nearest criminal",
+        description = "Blink, trigger the arrest prompt, blink back.",
+        callback = function()
+            task.spawn(arrestNearest)
+        end,
+    })
+
+    -- ----------------------------------------------------------------- misc
+    local miscTab = window:CreateTab({ name = "Misc" })
+
+    miscTab:CreateSection({ name = "Movement" })
+
+    miscTab:CreateToggle({
+        name = "Apply walk speed",
+        flag = "misc_applyspeed",
+        value = cfg.misc.applyspeed,
+        callback = function(v)
+            cfg.misc.applyspeed = v
+            applyMovement()
+        end,
+    })
+
+    miscTab:CreateSlider({
+        name = "Walk speed",
+        range = { 16, 200 },
+        increment = 1,
+        value = cfg.misc.walkspeed,
+        flag = "misc_ws",
+        callback = function(v)
+            cfg.misc.walkspeed = v
+            applyMovement()
+        end,
+    })
+
+    miscTab:CreateSlider({
+        name = "Jump power",
+        range = { 50, 300 },
+        increment = 5,
+        value = cfg.misc.jump,
+        flag = "misc_jump",
+        callback = function(v)
+            cfg.misc.jump = v
+            applyMovement()
+        end,
+    })
+
+    miscTab:CreateSection({ name = "Hub" })
+
+    miscTab:CreateButton({
+        name = "Unload",
+        callback = function()
+            if getgenv then getgenv().RR_LOADED = nil end
+            if RR.window then pcall(function() RR.window:Unload() end) end
+            for _, o in pairs(esp.objs) do destroyESP(o) end
+            setFullbright(false)
+        end,
+    })
+
+    window:Notify({
+        title = "ROB RUSH",
+        content = "Loaded. INSERT toggles the menu.",
+        duration = 6,
+    })
+end
+
+task.spawn(function()
+    pcall(buildUI)
+end)
+
+-- ============================================================================
+-- loops
+-- ============================================================================
+local espAccum = 0
+local shootAccum = 0
+local promptAccum = 0
+local lootAccum = 0
+
+RunService.RenderStepped:Connect(function(dt)
+    -- aim target, cheap: rescan every frame but only when needed
+    if cfg.aim.silent or cfg.aim.autoshoot then
+        scanTarget()
+    end
+
+    -- esp
+    espAccum = espAccum + dt
+    local interval = 1 / math.max(1, cfg.esp.rate)
+    if espAccum >= interval then
+        espAccum = 0
+        pcall(updateESP)
+    end
+
+    -- autoshoot
+    if cfg.aim.autoshoot then
+        shootAccum = shootAccum + dt
+        if shootAccum >= 1 / math.max(1, cfg.aim.rate) then
+            shootAccum = 0
+            if aim.part and aim.part.Parent then
+                click()
+            end
+        end
+    end
+
+    -- prompts
+    if cfg.loot.instant then
+        promptAccum = promptAccum + dt
+        if promptAccum >= 0.2 then
+            promptAccum = 0
+            pcall(applyPrompts)
+        end
+    end
+
+    -- loot
+    if cfg.loot.auto then
+        lootAccum = lootAccum + dt
+        if lootAccum >= 1 then
+            lootAccum = 0
+            task.spawn(function() pcall(autoLootStep) end)
+        end
+    end
+end)
+
+LP.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    applyMovement()
+end)
+
+installHook()

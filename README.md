@@ -1,0 +1,105 @@
+# ROB RUSH - hub
+
+Client-side hub for **ROB RUSH** (place `106029229464386` / `134478737307892`).
+Single-file Lua, Rayfield Gen2 menu. Written against the place dump, so the
+remotes, prompt names and tags are the ones the game actually uses.
+
+## Load
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/ntn11225566-star/robrush-hub/main/RobRush.lua"))()
+```
+
+If that throws `attempt to call a nil value` on line 1, the fetch came back
+empty (raw.githubusercontent rate-limits, and most executors return `nil` from
+`HttpGet` instead of erroring). Use the retry loader:
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/ntn11225566-star/robrush-hub/main/loader.lua"))()
+```
+
+`INSERT` toggles the menu, `END` unloads.
+
+## Features
+
+### ESP (Visuals)
+
+Player box, name, health bar, distance, role, weapon, tracer, skeleton, chams.
+
+**Wall check** colours every element by line of sight: **white** while real
+geometry sits between you and them, **green** the moment you can see them.
+Every character is excluded from the ray filter, so another player standing in
+front of your target is not counted as cover - only the map is. Checks are
+staggered to one per player per 150 ms and only run for players already on
+screen. Needs the executor's `Drawing` library; without it the ESP silently
+does nothing instead of erroring.
+
+Refresh rate is a slider (10-60 Hz) and there is a max-distance cut-off.
+
+### Silent aim (Aim)
+
+Hooks `__namecall` on `RobRushWeapons.Combat` and rewrites the target inside
+`Combat:FireServer("shoot", hit, pos, instance, carHit)`. The game still does
+its own ammo, cooldown, recoil, muzzle flash and sound - only the target is
+swapped. The camera never moves, so nothing looks off in third person.
+
+- **FOV** up to 360 degrees, i.e. no angle limit at all.
+- **Target bone** Head / Torso / Legs / Random. The part is passed straight
+  into the packet, so the server's own damage model treats it as a headshot.
+- **Auto shoot** clicks for you at the configured rate whenever a target is
+  valid. Uses `mouse1click` (or `VirtualUser` as a fallback).
+- **Wallbang** ignores geometry when picking a target.
+- **Party check** skips teammates (`RRParty` attribute).
+- **Target priority** crosshair angle or nearest.
+
+### Rapid fire (Combat)
+
+Sends the same shoot packet N times per shot (2-10) with an optional delay
+between each. Multiplies damage per trigger pull, so a normal duel becomes
+one-sided. Off by default.
+
+### Auto loot (Loot)
+
+Walks `CollectionService` tags `RRLootNode` and `RRPickup`, and for each node in
+range drives the game's own prompt - `<node>.RRLootPromptAt.RRLootPrompt` - so
+the container opens and the loot is taken through the same path a player would.
+**Blink to node** teleports you in, takes, and teleports you back, so you never
+walk. Nodes are on a 3 s cooldown so it does not spam.
+
+### Instant interaction (Loot)
+
+Every `ProximityPrompt` in the world becomes:
+
+- `MaxActivationDistance` = your slider (10-500 m), so you can use it from range
+- `RequiresLineOfSight` = false, so walls do not matter
+- `HoldDuration` = 0, so no hold bar
+
+That covers doors, shops, storage, trunks, stashes and the reward chest. The
+**Arrest nearest criminal** button blinks to the target, fires its `RRArrest`
+prompt, and blinks back.
+
+### Misc
+
+Fullbright, walk speed, jump power.
+
+## Notes
+
+- Rayfield Gen2 is fetched at runtime from `https://sirius.menu/gen2`, so the
+  interface stays current without a rebuild. If it fails to load the hub runs
+  headless on its defaults instead of erroring.
+- `Drawing`-based ESP needs an executor that exposes `Drawing` (Synapse,
+  Wave, Delta, Solara and friends). Highlight chams work without it.
+- Silent aim needs a working `__namecall` hook. If the executor blocks it the
+  hub says so once and keeps running.
+
+## Test
+
+```bash
+npm install fengari-node-cli
+npx fengari test/mock.lua RobRush.lua
+```
+
+`test/mock.lua` fakes the Roblox API surface the hub touches and asserts the
+pure parts: shoot-packet rewrite (single + pellet list + passthrough), prompt
+scan, loot take, render pass with no `Drawing`, and that a missing hook fails
+soft. Expected output ends with `rewrite pos=true inst=true`.

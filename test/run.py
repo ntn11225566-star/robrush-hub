@@ -1,0 +1,54 @@
+import os, sys, subprocess, shutil
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HUB = os.path.join(ROOT, "RobRush.lua")
+
+
+def parse_ok(path):
+    """luaparse via node - catches syntax errors before a user pastes it."""
+    if not shutil.which("node"):
+        print("node not found, skipping parse")
+        return True
+    js = (
+        "const p=require(process.argv[2]+'/luaparse'),fs=require('fs');"
+        "try{p.parse(fs.readFileSync(process.argv[1],'utf8'),{luaVersion:'5.3'});"
+        "console.log('parse OK')}catch(e){console.log('parse FAIL '+e.message);process.exit(1)}"
+    )
+    moddir = os.environ.get("NODE_PATH", "")
+    if moddir and os.path.isdir(os.path.join(moddir, "luaparse")):
+        r = subprocess.run(["node", "-e", js, path, moddir], capture_output=True, text=True)
+        print(r.stdout.strip() or r.stderr.strip())
+        return r.returncode == 0
+    print("luaparse not installed (npm i luaparse), skipping parse")
+    return True
+
+
+def run_mock():
+    """Fengari = Lua 5.3, so the hub runs against test/mock.lua headless."""
+    mock = os.path.join(ROOT, "test", "mock.lua")
+    exe = shutil.which("fengari") or shutil.which("lua")
+    if not exe:
+        print("no lua interpreter (npm i fengari-node-cli), skipping runtime test")
+        return True
+    r = subprocess.run([exe, mock, HUB], capture_output=True, text=True, cwd=ROOT)
+    out = (r.stdout + r.stderr).strip()
+    print(out)
+    checks = [
+        "LOADED_OK",
+        "rewrite pos=true inst=true",
+        "rewrite multi=true",
+        "passthrough=true",
+        "render ok=true",
+        "installHook=false",
+    ]
+    missing = [c for c in checks if c not in out]
+    if missing:
+        print("FAILED checks:", ", ".join(missing))
+        return False
+    print("all checks passed")
+    return True
+
+
+if __name__ == "__main__":
+    ok = parse_ok(HUB) and run_mock()
+    sys.exit(0 if ok else 1)
