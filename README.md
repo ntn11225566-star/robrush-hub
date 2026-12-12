@@ -164,6 +164,36 @@ an `RRUp_*` upgrade attribute. A multiplier written back onto an already scaled
 value would compound every frame, and turning the feature off restores the
 original numbers.
 
+### Collision and platform (Misc)
+
+Four toggles that look separate but are two primitives.
+
+**Noclip** walks every `BasePart` under your character and writes
+`CanCollide = false`. This is a client-local change: it stops your own client
+from resolving collisions, which is all noclip means. Nothing about it appears
+in a hit packet, so there is nothing for the server to validate. The original
+values are cached, so turning it off puts back what was there (including parts
+the game had already set false) rather than blanket `true`.
+
+**Noclip car too** runs the same strip over the car model `CarHit.carOf`
+returns for your root, so a seated player passes through the hull with you.
+
+**Ground follow** exists because `CanCollide = false` also frees you from the
+floor: with noclip on you sink through the map. A downward raycast finds the
+surface under you and the root is written back to `hit.Y + HipHeight +
+rootYSize/2` - the same ground offset the game's own rig uses (`groundOffset` in
+`RobRushCharacter`). Vertical velocity is zeroed on the same frame or the
+humanoid and the snap fight. No hit means no write, so stepping over a void
+leaves you falling instead of teleporting you to 0.
+
+**Platform** is a real anchored part, invisible, spawned under you. Height is
+latched once when you turn it on - `Platform follows me` only decides whether
+the disc travels with you horizontally; tracking Y as well would just glue you
+to it. Noclip makes the anchored part useless for holding you (your own
+collision is off), so there is a one-way code catch: inside the 6x6 footprint,
+above the disc last frame, below it now, still descending - snap to the top.
+Jumping up is untouched, which is what lets you get off it.
+
 Honest limit: this is client-side physics. The server does not simulate your
 car, so it will not correct it - but other players see whatever your client
 replicates, and a car moving faster than `Vmax` is visible to everyone.
@@ -205,11 +235,17 @@ Fullbright, walk speed, jump power.
 ## Test
 
 ```bash
-npm install fengari-node-cli
-npx fengari test/mock.lua RobRush.lua
+npm install fengari-node-cli luaparse
+NODE_PATH=./node_modules PATH=./node_modules/.bin:$PATH python test/run.py
 ```
 
 `test/mock.lua` fakes the Roblox API surface the hub touches and asserts the
 pure parts: shoot-packet rewrite (single + pellet list + passthrough), prompt
 scan, loot take, render pass with no `Drawing`, and that a missing hook fails
-soft. Expected output ends with `rewrite pos=true inst=true`.
+soft. Expected output ends with `all checks passed`.
+
+The collision section covers the parts that are easy to get wrong: noclip
+restoring the *original* `CanCollide` rather than `true`, ground follow with and
+without a raycast hit, the platform latching its height at enable time, and the
+one-way catch letting you jump off but not fall through.
+

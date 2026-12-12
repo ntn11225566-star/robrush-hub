@@ -4,8 +4,12 @@
 local log = {}
 local function say(...) log[#log + 1] = table.concat({ ... }, " ") end
 
+-- forward: CFrame helpers are defined far below, but inst() needs to sync
+-- Position <-> CFrame the way a real BasePart does before they exist
+local _mkcf
+
 local function inst(class, name)
-    local o = { ClassName = class, Name = name or class, _children = {}, _attrs = {} }
+    local o = { ClassName = class, Name = name or class, _children = {}, _attrs = {}, CanCollide = true }
     function o:IsA(c)
         if c == "BasePart" then return self.ClassName == "Part" or self.ClassName == "BasePart" end
         return self.ClassName == c or c == "Instance"
@@ -45,8 +49,38 @@ local function inst(class, name)
     function o:Destroy() end
     o._children = {}
     function o:Add(ch) self._children[#self._children + 1] = ch; ch.Parent = self; return ch end
+    -- a real BasePart keeps Position and CFrame as two views of the same
+    -- transform. the hub writes Position and reads CFrame (and the platform
+    -- reads its own CFrame back), so the mock has to do the same.
+    if class == "Part" or class == "BasePart" or class == "MeshPart" then
+        setmetatable(o, {
+            __index = function(t, k)
+                local cf = rawget(t, "_cf")
+                if k == "CFrame" then return cf end
+                if k == "Position" then return cf and cf.Position or nil end
+            end,
+            __newindex = function(t, k, v)
+                if k == "CFrame" then rawset(t, "_cf", v)
+                elseif k == "Position" then
+                    local cf = rawget(t, "_cf")
+                    rawset(t, "_cf", _mkcf(v, cf and cf.Yaw or 0))
+                else rawset(t, k, v) end
+            end,
+        })
+    end
     return o
 end
+
+-- the hub creates the platform itself, so Instance.new has to exist here
+Instance = {
+    new = function(class)
+        local o = inst(class, class)
+        o.CFrame = CFrame.new(Vector3.new(0, 0, 0))
+        o.Size = Vector3.new(1, 1, 1)
+        o.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+        return o
+    end,
+}
 
 -- vector
 local function vec(x, y, z)
@@ -89,6 +123,12 @@ local function mkcf(pos, yaw)
     cf.PointToObjectSpace = function(self, v) return v - self.Position end
     cf.VectorToObjectSpace = function(self, v) return v end
     return setmetatable(cf, {
+        __add = function(a, b)
+            if b.Position then
+                return mkcf(a.Position + b.Position, a.Yaw + (b.Yaw or 0))
+            end
+            return mkcf(a.Position + b, a.Yaw)
+        end,
         __mul = function(a, b)
             if b.Position then return mkcf(a.Position + b.Position, a.Yaw + (b.Yaw or 0)) end
             return a
@@ -99,6 +139,7 @@ CFrame = {
     new = function(p) return mkcf(p or Vector3.new(0, 0, 0)) end,
     Angles = function(_, y) return mkcf(Vector3.new(0, 0, 0), y) end,
 }
+_mkcf = mkcf
 RaycastParams = {
     new = function()
         return { FilterType = nil, IgnoreWater = nil, FilterDescendantsInstances = {}, AddToFilter = function() end }
@@ -150,9 +191,15 @@ lp.WaitForChild = function() return nil end
 
 local lpChar = inst("Model", "LPChar")
 local lpRoot = inst("Part", "HumanoidRootPart"); lpRoot.Position = Vector3.new(0, 3, 0)
+lpRoot.Size = Vector3.new(1, 2, 1)
 lpRoot.CFrame = CFrame.new(Vector3.new(0, 3, 0))
+lpRoot.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+local lpArm = inst("Part", "LeftArm"); lpArm.Position = Vector3.new(1, 3, 0)
+lpArm.CFrame = CFrame.new(Vector3.new(1, 3, 0))
+lpArm.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
 local lpHum = inst("Humanoid", "Humanoid"); lpHum.Health = 100; lpHum.MaxHealth = 100; lpHum.AutoRotate = true
-lpChar:Add(lpRoot); lpChar:Add(lpHum)
+lpHum.HipHeight = 2
+lpChar:Add(lpRoot); lpChar:Add(lpArm); lpChar:Add(lpHum)
 lp.Character = lpChar
 players[1] = lp
 
@@ -509,14 +556,18 @@ lpRoot.CFrame = CFrame.new(Vector3.new(0, 3, 0))
 local prePos = lpRoot.Position
 RR.cfg.antiaim.axis = "Yaw"
 say("antiaim step=" .. tostring(RR.antiAimStep(0.5) == true))
-say("antiaim keeps pos=" .. tostring(lpRoot.Position == prePos))
+-- vector equality is by value in Roblox; the mock returns fresh tables
+local function sameVec(a, b)
+    return a and b and math.abs(a.X - b.X) < 1e-9 and math.abs(a.Y - b.Y) < 1e-9 and math.abs(a.Z - b.Z) < 1e-9
+end
+say("antiaim keeps pos=" .. tostring(sameVec(lpRoot.Position, prePos)))
 say("antiaim turns=" .. tostring(math.abs(lpRoot.CFrame.Yaw) > 0.001))
 say("antiaim autorotate off=" .. tostring(lpHum.AutoRotate == false))
 local y1 = lpRoot.CFrame.Yaw
 RR.antiAimStep(0.5)
 say("antiaim spins=" .. tostring(lpRoot.CFrame.Yaw ~= y1))
 RR.antiAimReset()
-say("antiaim restore=" .. tostring(lpHum.AutoRotate == true and lpRoot.Position == prePos))
+say("antiaim restore=" .. tostring(lpHum.AutoRotate == true and sameVec(lpRoot.Position, prePos)))
 say("antiaim static=" .. tostring(math.abs(RR.antiAimYaw("Static", 0) - math.pi) < 1e-9))
 
 -- vehicle speed scales p.vTop / p.a0, the two numbers CarPhysics.step reads.
@@ -556,5 +607,83 @@ say("autoreload cooldown=" .. tostring(RR.autoReloadStep() == false))
 -- hook install without getrawmetatable must fail soft, not throw
 local ok3 = RR.installHook()
 say("installHook=" .. tostring(ok3))
+
+-- collision: noclip strips every BasePart in the character and remembers the
+-- old value, so turning it off puts back what was there rather than true
+lpRoot.CanCollide = false -- the game had this one off already
+lpArm.CanCollide = true
+RR.cfg.collision.noclip = true
+local did = RR.collisionStep()
+say("noclip stripped=" .. tostring(did.parts and did.parts > 0 and lpRoot.CanCollide == false))
+RR.cfg.collision.noclip = false
+RR.collisionStep()
+say("noclip released=" .. tostring(lpArm.CanCollide == true and lpRoot.CanCollide == false))
+
+-- ground follow uses the raycast hit, not a hardcoded height
+workspaceObj.Raycast = function(self, o, d, params)
+    return { Position = Vector3.new(0, 0, 0), Instance = { ClassName = "Part" }, Normal = Vector3.new(0, 1, 0) }
+end
+lpRoot.Position = Vector3.new(0, 12, 0)
+lpRoot.CFrame = CFrame.new(Vector3.new(0, 12, 0))
+RR.cfg.collision.groundfollow = true
+RR.collisionStep()
+say("ground follow=" .. tostring(math.abs(lpRoot.Position.Y - RR.standHeight(lpRoot)) < 1e-6))
+say("ground follow no fall=" .. tostring(lpRoot.AssemblyLinearVelocity.Y == 0))
+RR.cfg.collision.groundfollow = false
+workspaceObj.Raycast = function(self, o, d, params) return nil end
+-- no hit means no write: standing over the void must not teleport you to 0
+lpRoot.Position = Vector3.new(0, 12, 0)
+RR.cfg.collision.groundfollow = true
+RR.collisionStep()
+say("ground follow no hit=" .. tostring(lpRoot.Position.Y == 12))
+RR.cfg.collision.groundfollow = false
+
+-- platform: a real anchored floor. height is latched at enable time, so moving
+-- the root's Y must not drag the disc along with it
+local enableY = lpRoot.Position.Y
+RR.cfg.platform.enabled = true
+RR.cfg.platform.follow = true
+RR.collisionStep()
+local part = RR.platformPart and RR.platformPart()
+say("platform spawn=" .. tostring(part ~= nil and part.Anchored == true and part.Parent == workspace))
+lpRoot.Position = Vector3.new(6, 3, 0)
+RR.collisionStep()
+say("platform follows=" .. tostring(math.abs(part.CFrame.Position.X - 6) < 1e-6))
+say("platform level=" .. tostring(math.abs(part.CFrame.Position.Y - (enableY - RR.standHeight(lpRoot))) < 1e-6))
+RR.cfg.platform.follow = false
+lpRoot.Position = Vector3.new(20, 3, 0)
+RR.collisionStep()
+say("platform parks=" .. tostring(math.abs(part.CFrame.Position.X - 6) < 1e-6))
+-- the one-way catch: descending through the disc from above snaps you to its
+-- top; a rising root is left alone so you can jump off
+RR.cfg.platform.follow = true
+local topY = part.CFrame.Position.Y
+lpRoot.Position = Vector3.new(6, topY + 1, 0)
+RR.collisionStep()
+lpRoot.Position = Vector3.new(6, topY - 0.5, 0)
+lpRoot.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+RR.collisionStep()
+say("platform lands=" .. tostring(math.abs(lpRoot.Position.Y - (topY + RR.standHeight(lpRoot))) < 1e-6))
+lpRoot.Position = Vector3.new(6, topY - 2, 0)
+lpRoot.AssemblyLinearVelocity = Vector3.new(0, 5, 0)
+RR.collisionStep()
+say("platform jump off=" .. tostring(lpRoot.AssemblyLinearVelocity.Y == 5))
+RR.cfg.platform.enabled = false
+RR.collisionStep()
+say("platform despawn=" .. tostring(RR.platformPart() == nil))
+
+-- a respawn replaces the root, so the latched height has to follow the new one
+-- instead of leaving the disc across the map
+RR.cfg.platform.enabled = true
+RR.cfg.platform.follow = true
+RR.collisionStep()
+local fakeRoot = inst("Part", "HumanoidRootPart")
+fakeRoot.Size = Vector3.new(1, 2, 1)
+fakeRoot.Position = Vector3.new(0, 40, 0)
+lpChar._children = { fakeRoot, lpArm, lpHum }
+RR.collisionStep()
+say("platform respawn=" .. tostring(math.abs(RR.platformPart().CFrame.Position.Y - (40 - RR.standHeight(fakeRoot))) < 1e-6))
+RR.cfg.platform.enabled = false
+RR.collisionStep()
 
 for _, l in ipairs(log) do print(l) end

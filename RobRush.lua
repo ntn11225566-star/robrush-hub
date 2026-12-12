@@ -102,6 +102,15 @@ local cfg = {
         speed = 2,
         accel = 2,
     },
+    collision = {
+        noclip = false,
+        car = false,
+        groundfollow = false,
+    },
+    platform = {
+        enabled = false,
+        follow = false,
+    },
 }
 RR.cfg = cfg
 
@@ -755,6 +764,199 @@ local function vehicleReset()
     vehicleSeen = setmetatable({}, { __mode = "k" })
 end
 RR.vehicleReset = vehicleReset
+
+-- ============================================================================
+-- collision / platform
+-- ============================================================================
+-- Noclip is CanCollide=false on every part in the character. That is a local
+-- change: it only stops *your* client from resolving collisions, which is the
+-- whole point, and nothing about it can be validated from the hit packets.
+--
+-- The catch is that CanCollide=false also means the floor stops holding you, so
+-- "ground follow" and "platform" are the same primitive: keep the root at a
+-- given height by writing the Y back every frame. Ground follow takes that
+-- height from a downward raycast; platform takes it from a part you can place.
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+groundParams.IgnoreWater = true
+
+local platformPart, platformY = nil, nil
+local lastRootY = nil
+-- the root the height was latched against. a respawn hands you a new root and
+-- the old latched height is somewhere across the map, so it has to re-latch.
+local platformRoot = nil
+
+-- every part in the model that is not already off, cached so it can be put back
+local collOrig = setmetatable({}, { __mode = "k" })
+
+local function stripCollision(inst)
+    if not inst then return 0 end
+    local n = 0
+    for _, d in ipairs(inst:GetDescendants()) do
+        if d:IsA("BasePart") then
+            if collOrig[d] == nil then collOrig[d] = d.CanCollide end
+            if d.CanCollide ~= false then
+                pcall(function() d.CanCollide = false end)
+                n = n + 1
+            end
+        end
+    end
+    return n
+end
+RR.stripCollision = stripCollision
+
+-- restores the original values, including the ones that were already false
+local function releaseCollision()
+    local n = 0
+    for part, value in pairs(collOrig) do
+        if part.Parent then
+            pcall(function() part.CanCollide = value end)
+            n = n + 1
+        end
+    end
+    collOrig = setmetatable({}, { __mode = "k" })
+    return n
+end
+RR.releaseCollision = releaseCollision
+
+-- every character is excluded: the map is the only thing worth landing on, and
+-- another player standing under you is not a floor
+local function groundFilter()
+    local list = charFilter()
+    local out = {}
+    for i, v in ipairs(list) do out[i] = v end
+    if platformPart then out[#out + 1] = platformPart end
+    return out
+end
+
+-- the character's root sits (HipHeight + rootYSize/2) above the surface it
+-- stands on. this is the game's own groundOffset (RobRushCharacter), so ground
+-- follow puts the root exactly where the humanoid would have put it, and the
+-- result does not look like a hover on a different rig.
+local function standHeight(hrp)
+    local hum = hrp and hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+    local hip = (hum and hum.HipHeight) or 2
+    return hip + hrp.Size.Y / 2
+end
+RR.standHeight = standHeight
+
+-- standing height, not a constant: see standHeight
+local function groundHeight(hrp)
+    groundParams.FilterDescendantsInstances = groundFilter()
+    local hit = workspace:Raycast(hrp.Position, Vector3.new(0, -40, 0), groundParams)
+    if not hit then return nil end
+    return hit.Position.Y + standHeight(hrp)
+end
+RR.groundHeight = groundHeight
+-- read-only handles for the test; nil when the part is gone
+RR.platformPart = function() return platformPart end
+
+-- snap the root to y and kill the vertical speed, otherwise the humanoid pulls
+-- back to where physics wanted it and the two fight every frame
+local function snapY(hrp, targetY)
+    local p = hrp.Position
+    if math.abs(targetY - p.Y) < 1e-3 then return false end
+    local vel = hrp.AssemblyLinearVelocity
+    hrp.Position = Vector3.new(p.X, targetY, p.Z)
+    hrp.AssemblyLinearVelocity = Vector3.new(vel.X, 0, vel.Z)
+    return true
+end
+RR.snapY = snapY
+
+local function ensurePlatform()
+    if platformPart and platformPart.Parent then return platformPart end
+    if not Instance or not Instance.new then return nil end
+    local ok, part = pcall(function()
+        local p = Instance.new("Part")
+        p.Name = "RRPlatform"
+        p.Size = Vector3.new(6, 0.4, 6)
+        p.Anchored = true
+        p.CanCollide = true
+        p.Transparency = 1
+        p.Massless = true
+        p.Parent = workspace
+        return p
+    end)
+    platformPart = ok and part or nil
+    return platformPart
+end
+RR.ensurePlatform = ensurePlatform
+
+local function destroyPlatform()
+    if platformPart then
+        pcall(function() platformPart:Destroy() end)
+    end
+    platformPart, platformY = nil, nil
+    lastRootY = nil
+    platformRoot = nil
+end
+RR.destroyPlatform = destroyPlatform
+
+-- one pass for both features: noclip strips, ground follow snaps, platform parks
+-- a real part under you. returns what it actually did, so the test can see it.
+local function collisionStep()
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local did = {}
+
+    if cfg.collision.noclip then
+        did.parts = stripCollision(char)
+        if cfg.collision.car and hrp then
+            local car = carOf(hrp)
+            if car then did.car = stripCollision(car) end
+        end
+    elseif next(collOrig) then
+        did.released = releaseCollision()
+    end
+
+    if not hrp then return did end
+
+    if cfg.collision.groundfollow then
+        local y = groundHeight(hrp)
+        if y then did.ground = snapY(hrp, y) end
+    end
+
+    -- the part is a real anchored floor, so it holds you while you stand on it.
+    -- noclip turns your own collision off, though, and then you fall straight
+    -- through, so there is a code catch as well: only inside the footprint,
+    -- only when you were above it last frame and are below it now. that makes
+    -- it one-way, which is what lets you jump off and land back on.
+    if cfg.platform.enabled then
+        local part = ensurePlatform()
+        if part then
+            local pos = hrp.Position
+            local stand = standHeight(hrp)
+            -- height is latched once, when it is turned on, or again after a
+            -- respawn. follow only decides whether the disc travels with you
+            -- horizontally; if it tracked Y too you would just be glued to it
+            -- instead of standing on it.
+            if platformY == nil or platformRoot ~= hrp then
+                platformY = pos.Y - stand
+                platformRoot = hrp
+            end
+            local c = part.CFrame.Position
+            local at = cfg.platform.follow
+                and Vector3.new(pos.X, platformY, pos.Z)
+                or Vector3.new(c.X, platformY, c.Z)
+            part.CFrame = CFrame.new(at)
+            -- one-way catch: you were above the disc last frame and are below
+            -- it now, inside its footprint, still descending. snap you to the
+            -- top. jumping up is unaffected, which is what makes it one-way.
+            local top = platformY + 0.2
+            local inside = math.abs(pos.X - at.X) <= 3 and math.abs(pos.Z - at.Z) <= 3
+            local prev = lastRootY or pos.Y
+            if inside and prev >= top and pos.Y < top and hrp.AssemblyLinearVelocity.Y <= 0 then
+                did.platform = snapY(hrp, top + stand - 0.2)
+            end
+            lastRootY = hrp.Position.Y
+        end
+    elseif platformPart then
+        destroyPlatform()
+    end
+
+    return did
+end
+RR.collisionStep = collisionStep
 
 local reloadAt = -math.huge
 local function autoReloadStep()
@@ -2102,6 +2304,56 @@ local function buildUI()
         end,
     })
 
+    miscTab:CreateSection({ name = "Collision" })
+
+    miscTab:CreateToggle({
+        name = "Noclip",
+        description = "CanCollide off on your own parts. Local only, so nothing about it reaches the server.",
+        flag = "coll_noclip",
+        value = cfg.collision.noclip,
+        callback = function(v)
+            cfg.collision.noclip = v
+            collisionStep()
+        end,
+    })
+
+    miscTab:CreateToggle({
+        name = "Noclip car too",
+        description = "Also strips collision from the car you are sitting in.",
+        flag = "coll_car",
+        value = cfg.collision.car,
+        callback = function(v) cfg.collision.car = v end,
+    })
+
+    miscTab:CreateToggle({
+        name = "Ground follow",
+        description = "Holds your root at the height of whatever is below you, so noclip still walks on the map.",
+        flag = "coll_ground",
+        value = cfg.collision.groundfollow,
+        callback = function(v) cfg.collision.groundfollow = v end,
+    })
+
+    miscTab:CreateSection({ name = "Platform" })
+
+    miscTab:CreateToggle({
+        name = "Platform on",
+        description = "Spawns an invisible anchored part under you, at the height you turned it on.",
+        flag = "plat_on",
+        value = cfg.platform.enabled,
+        callback = function(v)
+            cfg.platform.enabled = v
+            if not v then destroyPlatform() end
+        end,
+    })
+
+    miscTab:CreateToggle({
+        name = "Platform follows me",
+        description = "Off parks it where you turned the feature on and you walk back off it.",
+        flag = "plat_follow",
+        value = cfg.platform.follow,
+        callback = function(v) cfg.platform.follow = v end,
+    })
+
     miscTab:CreateSection({ name = "Hub" })
 
     miscTab:CreateButton({
@@ -2123,6 +2375,10 @@ local function buildUI()
             antiAimReset()
             cfg.vehicle.enabled = false
             vehicleReset()
+            cfg.collision.noclip, cfg.collision.car, cfg.collision.groundfollow = false, false, false
+            releaseCollision()
+            cfg.platform.enabled, cfg.platform.follow = false, false
+            destroyPlatform()
             cfg.alerts.enabled = false
             for k in pairs(proxSeen) do proxSeen[k] = nil end
             setFullbright(false)
@@ -2161,6 +2417,12 @@ RunService.RenderStepped:Connect(function(dt)
     -- RenderStepped and not Heartbeat
     if cfg.antiaim.enabled then
         pcall(antiAimStep, dt)
+    end
+
+    -- collision is cheap and every toggle in it needs a per-frame pass: a
+    -- respawn hands you fresh parts with CanCollide back on
+    if cfg.collision.noclip or cfg.collision.groundfollow or cfg.platform.enabled then
+        pcall(collisionStep)
     end
 
     -- esp
