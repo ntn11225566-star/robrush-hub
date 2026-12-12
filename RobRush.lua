@@ -97,6 +97,11 @@ local cfg = {
         axis = "Yaw",
         speed = 20,
     },
+    vehicle = {
+        enabled = false,
+        speed = 2,
+        accel = 2,
+    },
 }
 RR.cfg = cfg
 
@@ -661,8 +666,97 @@ local function antiAimStep(dt)
 end
 RR.antiAimStep = antiAimStep
 
-local reloadAt = -math.huge
+-- ============================================================================
+-- vehicle speed
+-- ============================================================================
+-- CarPhysics runs entirely on the driving client: CarClient does
+-- `sim = CarPhysics.new(model, data)` and calls `sim:step(dt, input)`, which
+-- writes chassis.Force.Force and chassis.Torque.Torque itself. So the top speed
+-- and the acceleration are local numbers, not server ones.
+--
+-- step() reads two fields off `sim.p`, the table CarPhysics.derive() builds from
+-- CarData plus the RRUp_* upgrade attributes:
+--   p.vTop -> `1 - (v / (p.vTop * ...))^2.2`, the term that fades acceleration
+--            out at top speed
+--   p.a0   -> the raw acceleration scale
+-- Scaling both is the whole speed-up. Wrapping step instead of derive covers
+-- cars that already exist when the hub loads.
+local CarPhysics, vehicleOrig = nil, nil
+-- weak: sims are recreated every time a car is entered, and a dead one must not
+-- be kept alive by this table
+local vehicleSeen = setmetatable({}, { __mode = "k" })
 
+local function loadCarPhysics()
+    if CarPhysics then return CarPhysics end
+    pcall(function()
+        local cars = RS:WaitForChild("RobRushCars", 20)
+        if cars then CarPhysics = require(cars:WaitForChild("CarPhysics", 20)) end
+    end)
+    return CarPhysics
+end
+
+local function vehicleScale(p)
+    local speed = cfg.vehicle.enabled and math.max(1, cfg.vehicle.speed) or 1
+    local accel = cfg.vehicle.enabled and math.max(1, cfg.vehicle.accel) or 1
+
+    -- derive() rewrites these fields whenever an RRUp_ upgrade attribute
+    -- changes, so the base is re-read whenever the value is not what we last
+    -- wrote. re-applying a multiplier to an already scaled value would
+    -- compound every frame.
+    local wrote = p.__rrWrote
+    if wrote == nil or p.vTop ~= wrote.vTop then
+        p.__rrBase = p.__rrBase or {}
+        p.__rrBase.vTop = p.vTop
+    end
+    if wrote == nil or p.a0 ~= wrote.a0 then
+        p.__rrBase = p.__rrBase or {}
+        p.__rrBase.a0 = p.a0
+    end
+
+    local base = p.__rrBase
+    p.vTop = base.vTop * speed
+    p.a0 = base.a0 * accel
+    p.__rrWrote = { vTop = p.vTop, a0 = p.a0 }
+    return p.vTop, p.a0
+end
+RR.vehicleScale = vehicleScale
+
+local function applyVehicle()
+    local cp = loadCarPhysics()
+    if not cp then return false end
+    if vehicleOrig then return true end
+    vehicleOrig = cp.step
+    cp.step = function(self, dt, input)
+        if type(self) == "table" and type(self.p) == "table" then
+            vehicleSeen[self.p] = true
+            pcall(vehicleScale, self.p)
+        end
+        return vehicleOrig(self, dt, input)
+    end
+    return true
+end
+RR.applyVehicle = applyVehicle
+
+-- the scale is written into p, so it has to be taken back out when the feature
+-- is switched off - the game's own derive() will not do it for us
+local function vehicleReset()
+    local cp = loadCarPhysics()
+    if cp and vehicleOrig then
+        pcall(function() cp.step = vehicleOrig end)
+        vehicleOrig = nil
+    end
+    for p in pairs(vehicleSeen) do
+        if type(p) == "table" and type(p.__rrBase) == "table" then
+            if type(p.__rrBase.vTop) == "number" then p.vTop = p.__rrBase.vTop end
+            if type(p.__rrBase.a0) == "number" then p.a0 = p.__rrBase.a0 end
+            p.__rrWrote = nil
+        end
+    end
+    vehicleSeen = setmetatable({}, { __mode = "k" })
+end
+RR.vehicleReset = vehicleReset
+
+local reloadAt = -math.huge
 local function autoReloadStep()
     if not Combat then return false end
     local slot = LP:GetAttribute("RRWeaponSlot")
@@ -1866,6 +1960,42 @@ local function buildUI()
         callback = function(v) cfg.antiaim.speed = v end,
     })
 
+    -- ------------------------------------------------------------- vehicle
+    combatTab:CreateSection({ name = "Vehicle" })
+
+    combatTab:CreateToggle({
+        name = "Vehicle speed",
+        description = "Scales the driving physics the game runs on your own client: top speed and acceleration. CarPhysics.step writes chassis Force itself, so this is a local number, not a packet.",
+        flag = "vehicle_on",
+        value = cfg.vehicle.enabled,
+        callback = function(v)
+            cfg.vehicle.enabled = v
+            applyVehicle()
+        end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Top speed",
+        description = "Multiplies p.vTop, the term that fades acceleration out at top speed.",
+        range = { 1, 5 },
+        increment = 0.5,
+        value = cfg.vehicle.speed,
+        suffix = "x",
+        flag = "vehicle_speed",
+        callback = function(v) cfg.vehicle.speed = v end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Acceleration",
+        description = "Multiplies p.a0, the raw acceleration scale.",
+        range = { 1, 5 },
+        increment = 0.5,
+        value = cfg.vehicle.accel,
+        suffix = "x",
+        flag = "vehicle_accel",
+        callback = function(v) cfg.vehicle.accel = v end,
+    })
+
     -- ----------------------------------------------------------------- loot
     local lootTab = window:CreateTab({ name = "Loot" })
 
@@ -1991,6 +2121,8 @@ local function buildUI()
             applyRapid()
             cfg.antiaim.enabled = false
             antiAimReset()
+            cfg.vehicle.enabled = false
+            vehicleReset()
             cfg.alerts.enabled = false
             for k in pairs(proxSeen) do proxSeen[k] = nil end
             setFullbright(false)

@@ -180,8 +180,7 @@ wconfig._module = {
     dp9_m1 = { kind = "gun", reloadTime = 2, rpm = 600, rr = { cd = 0.1 } },
     Fists = { kind = "melee" },
 }
-local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat); weapons:Add(gunFeel); weapons:Add(wconfig)
--- CarHit: carOf walks up from a part looking for a Model with CarKey + Chassis
+local weapons = inst("Folder", "RobRushWeapons"); weapons:Add(combat); weapons:Add(gunFeel); weapons:Add(wconfig)-- CarHit: carOf walks up from a part looking for a Model with CarKey + Chassis
 local carHitMod = inst("ModuleScript", "CarHit")
 carHitMod._module = {
     carOf = function(part)
@@ -197,7 +196,18 @@ carHitMod._module = {
     end,
 }
 local chrFolder = inst("Folder", "RobRushCharacter"); chrFolder:Add(inventory); chrFolder:Add(carHitMod)
-RS:Add(weapons); RS:Add(chrFolder)
+-- CarPhysics: step() is what CarClient drives, and it reads vTop/a0 off the
+-- table derive() built. scaling those two is vehicle speed-up.
+local carPhysics = inst("ModuleScript", "CarPhysics")
+carPhysics._module = {
+    derive = function() return { vTop = 25.4, a0 = 9 } end,
+    step = function(self, dt, input)
+        self.lastInput = input
+        return "stepped"
+    end,
+}
+local carsFolder = inst("Folder", "RobRushCars"); carsFolder:Add(carPhysics)
+RS:Add(weapons); RS:Add(chrFolder); RS:Add(carsFolder)
 RS.WaitForChild = function(self, n)
     for _, c in ipairs(self._children) do if c.Name == n then return c end end
     return nil
@@ -508,6 +518,28 @@ say("antiaim spins=" .. tostring(lpRoot.CFrame.Yaw ~= y1))
 RR.antiAimReset()
 say("antiaim restore=" .. tostring(lpHum.AutoRotate == true and lpRoot.Position == prePos))
 say("antiaim static=" .. tostring(math.abs(RR.antiAimYaw("Static", 0) - math.pi) < 1e-9))
+
+-- vehicle speed scales p.vTop / p.a0, the two numbers CarPhysics.step reads.
+-- the base must be captured once, or the multiplier compounds every frame.
+say("vehicle applied=" .. tostring(RR.applyVehicle()))
+local sim = { p = carPhysics._module.derive() }
+RR.cfg.vehicle.enabled = true
+RR.cfg.vehicle.speed = 2
+RR.cfg.vehicle.accel = 3
+carPhysics._module.step(sim, 0.016, { throttle = 1 })
+say("vehicle vtop=" .. tostring(math.abs(sim.p.vTop - 25.4 * 2) < 1e-9))
+say("vehicle a0=" .. tostring(math.abs(sim.p.a0 - 9 * 3) < 1e-9))
+say("vehicle passes through=" .. tostring(sim.lastInput ~= nil))
+-- a second frame must not compound
+carPhysics._module.step(sim, 0.016, { throttle = 1 })
+say("vehicle no compound=" .. tostring(math.abs(sim.p.vTop - 25.4 * 2) < 1e-9))
+-- the game re-derives on an RRUp_ change; the new base must be picked up
+sim.p.vTop = 30
+carPhysics._module.step(sim, 0.016, { throttle = 1 })
+say("vehicle rederive=" .. tostring(math.abs(sim.p.vTop - 30 * 2) < 1e-9))
+RR.vehicleReset()
+say("vehicle restored=" .. tostring(math.abs(sim.p.vTop - 30) < 1e-9 and math.abs(sim.p.a0 - 9) < 1e-9))
+RR.cfg.vehicle.enabled = false
 
 -- auto reload: only fires when the equipped mag is at or below the threshold
 lp:SetAttribute("RRWeaponSlot", 0)

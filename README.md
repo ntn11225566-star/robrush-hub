@@ -142,6 +142,32 @@ Honest limit: the server still resolves the shot from the `hitInstance` the
 shooter puts in the packet. Anti aim makes them miss more, it does not make you
 immune.
 
+### Vehicle speed (Combat)
+
+`CarPhysics` runs entirely on the driving client: `CarClient` does
+`sim = CarPhysics.new(model, data)` and then `sim:step(dt, input)` every frame,
+which writes `chassis.Force.Force` and `chassis.Torque.Torque` itself. Top speed
+is a local number, not a server one.
+
+`step` reads two fields off `sim.p` (built by `CarPhysics.derive`):
+
+- `p.vTop` - feeds `1 - (v / p.vTop)^2.2`, the term that fades acceleration out
+  at top speed.
+- `p.a0` - the raw acceleration scale.
+
+Both are multiplied, so the car pulls harder **and** keeps pulling past its
+stock limit. `step` is wrapped rather than `derive`, so cars that already exist
+when the hub loads are covered too.
+
+The base is captured once per sim and re-read whenever the game re-derives on
+an `RRUp_*` upgrade attribute. A multiplier written back onto an already scaled
+value would compound every frame, and turning the feature off restores the
+original numbers.
+
+Honest limit: this is client-side physics. The server does not simulate your
+car, so it will not correct it - but other players see whatever your client
+replicates, and a car moving faster than `Vmax` is visible to everyone.
+
 ### Auto loot (Loot)
 
 Walks `CollectionService` tags `RRLootNode` and `RRPickup`, and for each node in
