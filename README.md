@@ -120,6 +120,28 @@ the most obvious. Off at 1x.
 The server owns the real ammo count: it writes `RRMag_N` back and the client
 mirrors it, so a reload the server refuses simply reverts the HUD.
 
+### Anti aim (Combat)
+
+Turns your character every frame without moving it. Fake yaw does **not** beat
+the game's own `AimAssist` - it targets
+`HumanoidRootPart.Position + Vector3.new(0, 0.6, 0)`, a point on the yaw axis,
+so rotating around it shifts that point by exactly zero.
+
+What it does beat is the hit point. Every shooter builds `hitPos` from your
+part world positions on **their** client, so spinning the body makes `Head`,
+`UpperTorso` and limbs orbit the root every frame and the position they resolve
+is stale by the time the packet lands. Same reason it wrecks manual aim.
+
+- **Yaw** steady spin, **Jitter** random flick, **Static** 180 degrees.
+- The root **position is written back identical** - only rotation changes.
+  `RRACGuardClient` is a position check, and a moved root is what trips it.
+- `Humanoid.AutoRotate` is turned off while it runs and restored on unload, so
+  the engine does not fight the spin.
+
+Honest limit: the server still resolves the shot from the `hitInstance` the
+shooter puts in the packet. Anti aim makes them miss more, it does not make you
+immune.
+
 ### Auto loot (Loot)
 
 Walks `CollectionService` tags `RRLootNode` and `RRPickup`, and for each node in

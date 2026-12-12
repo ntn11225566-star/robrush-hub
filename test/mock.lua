@@ -81,15 +81,23 @@ local function v2(x, y)
     return setmetatable(v, { __index = { Magnitude = function(t) return math.sqrt(t.X ^ 2 + t.Y ^ 2) end } })
 end
 Vector2 = { new = function(x, y) return v2(x, y) end }
+-- cframe: translation + yaw, enough for the anti-aim and car-tuple code paths
+local function mkcf(pos, yaw)
+    local cf = { Position = pos, Yaw = yaw or 0, LookVector = Vector3.new(0, 0, -1) }
+    -- identity-ish transforms: the tests only assert the payload is built and
+    -- shaped like the game's tuple
+    cf.PointToObjectSpace = function(self, v) return v - self.Position end
+    cf.VectorToObjectSpace = function(self, v) return v end
+    return setmetatable(cf, {
+        __mul = function(a, b)
+            if b.Position then return mkcf(a.Position + b.Position, a.Yaw + (b.Yaw or 0)) end
+            return a
+        end,
+    })
+end
 CFrame = {
-    new = function(p)
-        local cf = { Position = p or Vector3.new(0, 0, 0), LookVector = Vector3.new(0, 0, -1) }
-        -- identity-ish transforms are enough: the tests only assert that the
-        -- payload is built and shaped like the game's tuple
-        cf.PointToObjectSpace = function(self, v) return v - self.Position end
-        cf.VectorToObjectSpace = function(self, v) return v end
-        return cf
-    end,
+    new = function(p) return mkcf(p or Vector3.new(0, 0, 0)) end,
+    Angles = function(_, y) return mkcf(Vector3.new(0, 0, 0), y) end,
 }
 RaycastParams = {
     new = function()
@@ -143,7 +151,7 @@ lp.WaitForChild = function() return nil end
 local lpChar = inst("Model", "LPChar")
 local lpRoot = inst("Part", "HumanoidRootPart"); lpRoot.Position = Vector3.new(0, 3, 0)
 lpRoot.CFrame = CFrame.new(Vector3.new(0, 3, 0))
-local lpHum = inst("Humanoid", "Humanoid"); lpHum.Health = 100; lpHum.MaxHealth = 100
+local lpHum = inst("Humanoid", "Humanoid"); lpHum.Health = 100; lpHum.MaxHealth = 100; lpHum.AutoRotate = true
 lpChar:Add(lpRoot); lpChar:Add(lpHum)
 lp.Character = lpChar
 players[1] = lp
@@ -484,6 +492,22 @@ RR.cfg.rapid.enabled = false
 RR.cfg.rapid.count = 1
 RR.applyRapid()
 say("rapid restored=" .. tostring(wc.rc556_m1.rr.cd == 0.0909 and wc.rc556_m1.rpm == 660))
+
+-- anti aim turns the character without moving it: the guard is a position
+-- check, so the root position must stay byte identical while facing changes
+lpRoot.CFrame = CFrame.new(Vector3.new(0, 3, 0))
+local prePos = lpRoot.Position
+RR.cfg.antiaim.axis = "Yaw"
+say("antiaim step=" .. tostring(RR.antiAimStep(0.5) == true))
+say("antiaim keeps pos=" .. tostring(lpRoot.Position == prePos))
+say("antiaim turns=" .. tostring(math.abs(lpRoot.CFrame.Yaw) > 0.001))
+say("antiaim autorotate off=" .. tostring(lpHum.AutoRotate == false))
+local y1 = lpRoot.CFrame.Yaw
+RR.antiAimStep(0.5)
+say("antiaim spins=" .. tostring(lpRoot.CFrame.Yaw ~= y1))
+RR.antiAimReset()
+say("antiaim restore=" .. tostring(lpHum.AutoRotate == true and lpRoot.Position == prePos))
+say("antiaim static=" .. tostring(math.abs(RR.antiAimYaw("Static", 0) - math.pi) < 1e-9))
 
 -- auto reload: only fires when the equipped mag is at or below the threshold
 lp:SetAttribute("RRWeaponSlot", 0)

@@ -92,6 +92,11 @@ local cfg = {
         range = 60,
         party = true,
     },
+    antiaim = {
+        enabled = false,
+        axis = "Yaw",
+        speed = 20,
+    },
 }
 RR.cfg = cfg
 
@@ -590,6 +595,71 @@ local function applyRapid()
     return true
 end
 RR.applyRapid = applyRapid
+
+-- ============================================================================
+-- anti aim
+-- ============================================================================
+-- Fake yaw/spin does not beat the game's own AimAssist: it targets
+-- `HumanoidRootPart.Position + (0, 0.6, 0)`, a point on the yaw axis, so
+-- rotating around it moves that point by zero.
+--
+-- What it does beat is the hit point. Every shooter builds `hitPos` from the
+-- victim's part world positions on the *shooter's* client. Spinning the
+-- character makes Head / UpperTorso / limbs orbit the root every frame, so the
+-- position the shooter's client resolves is already stale by the time the
+-- packet reaches the server. Same reason it wrecks manual aim.
+--
+-- Only rotation changes. `HRP.Position` is written back byte-identical, because
+-- RRACGuardClient is a position check and a moved root is what trips it.
+local aaState = { hrp = nil, hum = nil, autoRotate = nil, angle = 0, axis = "Yaw" }
+
+local function antiAimReset()
+    local hum, hrp = aaState.hum, aaState.hrp
+    if hum and aaState.autoRotate ~= nil then
+        pcall(function() hum.AutoRotate = aaState.autoRotate end)
+    end
+    if hrp and hrp.Parent then
+        pcall(function() hrp.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, 0, 0) end)
+    end
+    aaState.hrp, aaState.hum, aaState.autoRotate = nil, nil, nil
+    aaState.angle, aaState.axis = 0, "Yaw"
+end
+RR.antiAimReset = antiAimReset
+
+-- pure: how far to turn this frame. Yaw = steady spin, Jitter = random flick.
+local function antiAimYaw(axis, angle)
+    if axis == "Jitter" then return math.rad(math.random(-180, 180)) end
+    if axis == "Static" then return math.rad(180) end
+    return angle
+end
+RR.antiAimYaw = antiAimYaw
+
+local function antiAimStep(dt)
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or not hrp.Parent or hum.Health <= 0 then
+        aaState.hrp = nil
+        return false
+    end
+
+    if aaState.hrp ~= hrp or aaState.hum ~= hum or aaState.axis ~= cfg.antiaim.axis then
+        antiAimReset()
+        aaState.hrp, aaState.hum = hrp, hum
+        aaState.axis = cfg.antiaim.axis
+        aaState.autoRotate = hum.AutoRotate
+        pcall(function() hum.AutoRotate = false end)
+    end
+
+    aaState.angle = (aaState.angle + dt * math.rad(math.max(1, cfg.antiaim.speed))) % (math.pi * 2)
+    local yaw = antiAimYaw(cfg.antiaim.axis, aaState.angle)
+
+    -- same position, different facing: the guard only looks at position
+    local pos = hrp.Position
+    hrp.CFrame = CFrame.new(pos) * CFrame.Angles(0, yaw, 0)
+    return true
+end
+RR.antiAimStep = antiAimStep
 
 local reloadAt = -math.huge
 
@@ -1760,6 +1830,42 @@ local function buildUI()
         end,
     })
 
+    -- ------------------------------------------------------------- anti aim
+    combatTab:CreateSection({ name = "Anti aim" })
+
+    combatTab:CreateToggle({
+        name = "Anti aim",
+        description = "Turns your character every frame without moving it. Their client builds the hit point from your part positions, so the point it aims at keeps changing. Yaw is only rotation - the root position is written back identical, because the guard is a position check.",
+        flag = "antiaim_on",
+        value = cfg.antiaim.enabled,
+        callback = function(v)
+            cfg.antiaim.enabled = v
+            if not v then antiAimReset() end
+        end,
+    })
+
+    combatTab:CreateDropdown({
+        name = "Anti aim mode",
+        options = { "Yaw", "Jitter", "Static" },
+        value = cfg.antiaim.axis,
+        flag = "antiaim_axis",
+        callback = function(v)
+            cfg.antiaim.axis = (type(v) == "table") and v[1] or v
+            antiAimReset()
+        end,
+    })
+
+    combatTab:CreateSlider({
+        name = "Anti aim speed",
+        description = "Degrees per second of body rotation. Only used by Yaw.",
+        range = { 1, 180 },
+        increment = 1,
+        value = cfg.antiaim.speed,
+        suffix = "deg/s",
+        flag = "antiaim_speed",
+        callback = function(v) cfg.antiaim.speed = v end,
+    })
+
     -- ----------------------------------------------------------------- loot
     local lootTab = window:CreateTab({ name = "Loot" })
 
@@ -1883,6 +1989,8 @@ local function buildUI()
             cfg.rapid.enabled = false
             cfg.rapid.count = 1
             applyRapid()
+            cfg.antiaim.enabled = false
+            antiAimReset()
             cfg.alerts.enabled = false
             for k in pairs(proxSeen) do proxSeen[k] = nil end
             setFullbright(false)
@@ -1915,6 +2023,12 @@ RunService.RenderStepped:Connect(function(dt)
     -- aim target, cheap: rescan every frame but only when needed
     if cfg.aim.silent or cfg.aim.autoshoot or cfg.aim.wallbang then
         scanTarget()
+    end
+
+    -- anti aim must run after the physics step has written the body, hence
+    -- RenderStepped and not Heartbeat
+    if cfg.antiaim.enabled then
+        pcall(antiAimStep, dt)
     end
 
     -- esp
